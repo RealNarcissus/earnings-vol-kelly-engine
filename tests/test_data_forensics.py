@@ -240,6 +240,11 @@ def test_large_spot_mismatch_raises_value_error_loudly() -> None:
     with pytest.raises(ValueError, match="exceeds tolerance"):
         load_and_audit_market(market.daily_bars, market.earnings, chains)
 
+    chains_nan = market.option_chains.copy()
+    chains_nan.at[0, "underlying_spot"] = float("nan")
+    with pytest.raises(ValueError, match="exceeds tolerance"):
+        load_and_audit_market(market.daily_bars, market.earnings, chains_nan)
+
 
 def test_ambiguous_multi_ticker_rename_raises_value_error() -> None:
     market = generate_market(GeneratorConfig(world="world_a_full", n_quarters=16, seed=42))
@@ -738,6 +743,41 @@ def test_option_quote_leg_event_context_and_trade_decision_guards() -> None:
             net_call_contracts=-2,
             expected_pnl_dollars=100.0,
             ce_log_wealth_bps=5.0,
+        )
+
+    long_call = OptionLeg("call", 145.0, exp_d, 1, 1.80, 2.00, 0.80)
+    with pytest.raises(ValueError, match="quantity_units > 0 and non-empty legs"):
+        TradeDecision(
+            event_id="TARGET_2024Q1",
+            ticker="TARGET",
+            entry_date=entry_d,
+            strategy_name="test",
+            structure_name="long_strangle",
+            quantity_units=0,
+            legs=(long_call,),
+            entry_debit_dollars=200.0,
+            round_trip_commission_dollars=1.30,
+            analytical_max_loss_dollars=201.30,
+            net_call_contracts=1,
+            expected_pnl_dollars=10.0,
+            ce_log_wealth_bps=1.0,
+        )
+
+    with pytest.raises(ValueError, match="quantity_units > 0 and non-empty legs"):
+        TradeDecision(
+            event_id="TARGET_2024Q1",
+            ticker="TARGET",
+            entry_date=entry_d,
+            strategy_name="test",
+            structure_name="long_strangle",
+            quantity_units=1,
+            legs=(),
+            entry_debit_dollars=0.0,
+            round_trip_commission_dollars=0.0,
+            analytical_max_loss_dollars=0.0,
+            net_call_contracts=0,
+            expected_pnl_dollars=0.0,
+            ce_log_wealth_bps=0.0,
         )
 
 

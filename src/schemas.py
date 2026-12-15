@@ -548,19 +548,21 @@ class TradeDecision:
                 f"net_call_contracts ({self.net_call_contracts}) != "
                 f"sum of call leg contracts ({computed_net_calls})"
             )
-        is_no_trade_name = self.structure_name == "NO_TRADE"
-        is_empty_position = self.quantity_units == 0 and len(self.legs) == 0
-        if is_no_trade_name != is_empty_position:
+        if self.structure_name == "NO_TRADE":
+            if self.quantity_units != 0 or len(self.legs) != 0:
+                raise ValueError("NO_TRADE decision must have quantity_units == 0 and empty legs")
+            if (
+                self.entry_debit_dollars != 0.0
+                or self.round_trip_commission_dollars != 0.0
+                or self.analytical_max_loss_dollars != 0.0
+            ):
+                raise ValueError(
+                    "NO_TRADE decision must have zero debit, commission, and max loss"
+                )
+        elif self.quantity_units <= 0 or len(self.legs) == 0:
             raise ValueError(
-                "structure_name == 'NO_TRADE' iff quantity_units == 0 and len(legs) == 0"
-            )
-        if is_no_trade_name and (
-            self.entry_debit_dollars != 0.0
-            or self.round_trip_commission_dollars != 0.0
-            or self.analytical_max_loss_dollars != 0.0
-        ):
-            raise ValueError(
-                "NO_TRADE decision must have zero debit, commission, and max loss"
+                "Active TradeDecision (structure_name != 'NO_TRADE') must have "
+                "quantity_units > 0 and non-empty legs"
             )
 
 

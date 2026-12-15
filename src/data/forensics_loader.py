@@ -600,10 +600,10 @@ def _step6_reconcile_spot_rounding(
         for row_idx, spot_val in zip(grp.index, grp["underlying_spot"], strict=True):
             spot_f = float(spot_val)
             diff = abs(spot_f - canonical_close)
-            if diff > upper_bound:
+            if not math.isfinite(spot_f) or diff > upper_bound:
                 raise ValueError(
                     f"Option chain underlying_spot mismatch exceeds tolerance for "
-                    f"({t_str!r}, {q_date}): underlying_spot={spot_f:.4f}, "
+                    f"({t_str!r}, {q_date}): underlying_spot={spot_f!r}, "
                     f"canonical_close={canonical_close:.4f}, |diff|={diff:.4f} > "
                     f"upper_bound={upper_bound:.4f}"
                 )
