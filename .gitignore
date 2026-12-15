@@ -1,0 +1,21 @@
+# Local multi-agent harness routing (never push publicly)
+docs/ORCHESTRATION.md
+
+# Python / uv environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.hypothesis/
+
+# Packaging & build artifacts
+build/
+dist/
+*.egg-info/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
