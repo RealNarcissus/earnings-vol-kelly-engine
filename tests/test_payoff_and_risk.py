@@ -238,12 +238,18 @@ def test_domain_rejections_strict_true_vs_strict_false() -> None:
         audit_structure_risk([zero_ask_buy], strict=True)
     assert audit_structure_risk([zero_ask_buy], strict=False).accepted is False
 
-    # 5. entry_bid < 0 on sell (bypassing OptionLeg.__post_init__)
+    # 5. entry_bid < 0 on sell AND buy (bypassing OptionLeg.__post_init__)
     neg_bid_sell = _leg("put", 100.0, -1, 0.0, 0.2)
     object.__setattr__(neg_bid_sell, "entry_bid_per_share", -0.05)
     with pytest.raises(ValueError, match="entry_bid_per_share >= 0"):
         audit_structure_risk([neg_bid_sell], strict=True)
     assert audit_structure_risk([neg_bid_sell], strict=False).accepted is False
+
+    neg_bid_buy = _leg("call", 100.0, +1, 0.0, 0.2)
+    object.__setattr__(neg_bid_buy, "entry_bid_per_share", -0.05)
+    with pytest.raises(ValueError, match="entry_bid_per_share >= 0"):
+        audit_structure_risk([neg_bid_buy], strict=True)
+    assert audit_structure_risk([neg_bid_buy], strict=False).accepted is False
 
     # 6. entry_bid == 0.0 on sell IS ALLOWED (when defined risk)
     zero_bid_sell_spread = [
@@ -302,14 +308,36 @@ def test_compute_realized_pnl_and_mtm_grid_consistency() -> None:
     )
     assert math.isclose(float(mtm[0]), res.net_pnl_dollars, abs_tol=1e-12)
 
-    # Worthless long close (exit_bid == 0.0): exit fee still charged
-    worthless_long_exit = [
-        _exit_quote("call", 100.0, 0.0, 0.05, spot=80.0),
+    # 1-DTE worthless long close (uniform quote_date=EXIT_DATE): exit fee still charged
+    worthless_1dte_exit = [
+        _exit_quote("call", 100.0, 0.0, 0.05, spot=80.0, quote_date=EXIT_DATE),
+        _exit_quote("call", 110.0, 0.0, 0.02, spot=80.0, quote_date=EXIT_DATE),
+    ]
+    res_w1 = compute_realized_pnl(legs, worthless_1dte_exit)
+    assert math.isclose(res_w1.exit_cashflow_dollars, -4.0, abs_tol=1e-9)
+    assert math.isclose(res_w1.net_pnl_dollars, -544.0 - 8.0 * fee, abs_tol=1e-9)
+
+    # 0-DTE worthless expiry close (uniform quote_date=EXP, bid=0.0, ask=0.0)
+    worthless_0dte_exit = [
+        _exit_quote("call", 100.0, 0.0, 0.0, spot=80.0, quote_date=EXP),
         _exit_quote("call", 110.0, 0.0, 0.0, spot=80.0, quote_date=EXP),
     ]
-    res_wl = compute_realized_pnl(legs, worthless_long_exit)
-    assert math.isclose(res_wl.exit_cashflow_dollars, 0.0, abs_tol=1e-9)
-    assert math.isclose(res_wl.net_pnl_dollars, -540.0 - 8.0 * fee, abs_tol=1e-9)
+    res_w0 = compute_realized_pnl(legs, worthless_0dte_exit)
+    assert math.isclose(res_w0.exit_cashflow_dollars, 0.0, abs_tol=1e-9)
+    assert math.isclose(res_w0.net_pnl_dollars, -540.0 - 8.0 * fee, abs_tol=1e-9)
+
+    # Reject snapshot="entry", mixed ticker, and mixed quote_date in exit_chain
+    entry_snapshot_quote = replace(exit_chain[0], snapshot="entry")
+    with pytest.raises(ValueError, match="snapshot == 'exit'"):
+        compute_realized_pnl(legs, [entry_snapshot_quote, exit_chain[1]])
+
+    mixed_ticker_quote = replace(exit_chain[1], ticker="OTHER")
+    with pytest.raises(ValueError, match="Mixed ticker"):
+        compute_realized_pnl(legs, [exit_chain[0], mixed_ticker_quote])
+
+    mixed_date_quote = _exit_quote("call", 110.0, 0.0, 0.0, spot=80.0, quote_date=EXP)
+    with pytest.raises(ValueError, match="Mixed quote_date"):
+        compute_realized_pnl(legs, [worthless_1dte_exit[0], mixed_date_quote])
 
     # Missing leg raises ValueError
     with pytest.raises(ValueError, match="Missing exit quote"):
@@ -330,6 +358,37 @@ def test_compute_realized_pnl_and_mtm_grid_consistency() -> None:
             np.array([[True], [False]]),  # type: ignore[arg-type]
             np.array([[1.0], [1.0]]),
         )
+
+
+def test_scale_legs_to_risk_cap_numerical_edge_counterexamples() -> None:
+    # Cold Gate #1 counterexample A: near-zero floating-point residual max loss with tiny cap
+    spread_near_zero = [
+        _leg("put", 41.52, +1, 2.90, 2.93),
+        _leg("put", 44.03, -1, 5.44, 5.48),
+    ]
+    q_a = scale_legs_to_risk_cap(
+        spread_near_zero,
+        max_risk_cap_dollars=1e-7,
+        commission_per_contract_dollars=0.0,
+    )
+    assert q_a >= 1
+    scaled_a = [replace(leg, contracts=leg.contracts * q_a) for leg in spread_near_zero]
+    assert audit_structure_risk(
+        scaled_a, max_risk_cap_dollars=1e-7, commission_per_contract_dollars=0.0, strict=True
+    ).accepted
+
+    # Cold Gate #1 counterexample B: cap / unit_loss would overflow float64 (1e305 / 1e-10)
+    tiny_ask_leg = [_leg("call", 100.0, +1, 0.0, 1e-12)]
+    q_b = scale_legs_to_risk_cap(
+        tiny_ask_leg,
+        max_risk_cap_dollars=1e305,
+        commission_per_contract_dollars=0.0,
+    )
+    assert q_b == MAX_ABS_CONTRACTS
+    scaled_b = [replace(leg, contracts=leg.contracts * q_b) for leg in tiny_ask_leg]
+    assert audit_structure_risk(
+        scaled_b, max_risk_cap_dollars=1e305, commission_per_contract_dollars=0.0, strict=True
+    ).accepted
 
 
 # ---------------------------------------------------------------------------

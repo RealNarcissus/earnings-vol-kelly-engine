@@ -321,6 +321,20 @@ def audit_structure_risk(
         seen_keys.add(key)
 
     for idx, leg in enumerate(validated_legs):
+        if leg.bid < 0.0:
+            return _reject_or_raise(
+                strict=strict,
+                reason=f"Leg legs[{idx}] requires entry_bid_per_share >= 0, got {leg.bid}",
+                net_call_contracts=net_call_contracts,
+                total_contracts=total_contracts,
+                entry_debit_dollars=entry_debit,
+                entry_commission_dollars=entry_commission,
+                round_trip_commission_dollars=round_trip_commission,
+                min_expiry_pnl_dollars=-math.inf,
+                analytical_max_loss_dollars=math.inf,
+                worst_vertex_spot_per_share=math.inf,
+                vertex_spots=vertex_spots,
+            )
         if leg.bid > leg.ask:
             return _reject_or_raise(
                 strict=strict,
@@ -339,20 +353,6 @@ def audit_structure_risk(
             return _reject_or_raise(
                 strict=strict,
                 reason=f"Buy leg legs[{idx}] requires entry_ask_per_share > 0, got {leg.ask}",
-                net_call_contracts=net_call_contracts,
-                total_contracts=total_contracts,
-                entry_debit_dollars=entry_debit,
-                entry_commission_dollars=entry_commission,
-                round_trip_commission_dollars=round_trip_commission,
-                min_expiry_pnl_dollars=-math.inf,
-                analytical_max_loss_dollars=math.inf,
-                worst_vertex_spot_per_share=math.inf,
-                vertex_spots=vertex_spots,
-            )
-        if leg.contracts < 0 and leg.bid < 0.0:
-            return _reject_or_raise(
-                strict=strict,
-                reason=f"Sell leg legs[{idx}] requires entry_bid_per_share >= 0, got {leg.bid}",
                 net_call_contracts=net_call_contracts,
                 total_contracts=total_contracts,
                 entry_debit_dollars=entry_debit,
@@ -538,8 +538,24 @@ def compute_realized_pnl(
     if len(exit_chain) == 0:
         raise ValueError("exit_chain must be non-empty")
 
+    first_exit = exit_chain[0]
+    first_ticker = first_exit.ticker
+    first_quote_date = first_exit.quote_date
+
     exit_by_key: dict[tuple[OptionType, float, date], OptionQuote] = {}
     for quote in exit_chain:
+        if quote.snapshot != "exit":
+            raise ValueError(
+                f"compute_realized_pnl requires snapshot == 'exit', got {quote.snapshot!r}"
+            )
+        if quote.ticker != first_ticker:
+            raise ValueError(
+                f"Mixed ticker in exit_chain: {first_ticker!r} and {quote.ticker!r}"
+            )
+        if quote.quote_date != first_quote_date:
+            raise ValueError(
+                f"Mixed quote_date in exit_chain: {first_quote_date} and {quote.quote_date}"
+            )
         key = (quote.option_type, quote.strike_per_share, quote.expiration_date)
         if key in exit_by_key:
             raise ValueError(
@@ -623,25 +639,37 @@ def scale_legs_to_risk_cap(
     max_abs_unit = max(abs(int(leg.contracts)) for leg in unit_legs)
     max_feasible_q = MAX_ABS_CONTRACTS // max_abs_unit
 
-    if unit_audit.analytical_max_loss_dollars <= 0.0:
-        return max_feasible_q
-
-    q = min(int(math.floor(cap / unit_audit.analytical_max_loss_dollars)), max_feasible_q)
+    unit_loss = unit_audit.analytical_max_loss_dollars
+    if unit_loss <= 0.0 or (cap / float(max_feasible_q)) >= unit_loss:
+        q = max_feasible_q
+    else:
+        q = min(int(math.floor(cap / unit_loss)), max_feasible_q)
 
     def _scaled_passes(scale: int) -> bool:
         if scale <= 0 or scale > max_feasible_q:
             return False
         scaled = [replace(leg, contracts=int(leg.contracts) * scale) for leg in unit_legs]
-        res = audit_structure_risk(
-            scaled,
-            max_risk_cap_dollars=cap,
-            commission_per_contract_dollars=fee,
-            strict=False,
-        )
+        try:
+            res = audit_structure_risk(
+                scaled,
+                max_risk_cap_dollars=cap,
+                commission_per_contract_dollars=fee,
+                strict=False,
+            )
+        except ValueError:
+            return False
         return res.accepted
 
-    while q > 0 and not _scaled_passes(q):
-        q -= 1
+    if q > 0 and not _scaled_passes(q):
+        lo, hi = 0, q
+        while lo + 1 < hi:
+            mid = (lo + hi) // 2
+            if _scaled_passes(mid):
+                lo = mid
+            else:
+                hi = mid
+        q = lo
+
     while q < max_feasible_q and _scaled_passes(q + 1):
         q += 1
 

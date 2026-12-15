@@ -18,6 +18,7 @@ from src.schemas import OptionQuote, OptionType
 
 _INV_SQRT_2PI: float = 1.0 / math.sqrt(2.0 * math.pi)
 _PDF_D1_CLIP: float = 40.0
+_MIN_LIVE_VOL_SQRT_T: float = 1e-150
 
 NumericLike = float | int | np.floating | np.integer | np.ndarray | Sequence[float]
 
@@ -134,18 +135,28 @@ def bs_price(
         spot, strike, t_years, rate, sigma, option_type
     )
 
-    live = (t_arr > 0.0) & (sig_arr > 0.0)
+    pos_ts = (t_arr > 0.0) & (sig_arr > 0.0)
+    raw_vol_sqrt_t = np.where(
+        pos_ts,
+        np.where(pos_ts, sig_arr, 0.0) * np.sqrt(np.where(pos_ts, t_arr, 0.0)),
+        0.0,
+    )
+    live = pos_ts & np.isfinite(raw_vol_sqrt_t) & (raw_vol_sqrt_t > _MIN_LIVE_VOL_SQRT_T)
+
     safe_t = np.where(live, t_arr, 1.0)
     safe_sigma = np.where(live, sig_arr, 1.0)
+    safe_r = np.where(live, r_arr, 0.0)
+    vol_sqrt_t = np.where(live, raw_vol_sqrt_t, 1.0)
+    disc_live = np.exp(-safe_r * safe_t)
 
-    sqrt_t = np.sqrt(safe_t)
-    vol_sqrt_t = safe_sigma * sqrt_t
-    disc_live = np.exp(-r_arr * safe_t)
-
-    d1 = (np.log(s_arr / k_arr) + (r_arr + 0.5 * safe_sigma * safe_sigma) * safe_t) / vol_sqrt_t
+    d1 = (
+        np.log(s_arr) - np.log(k_arr) + (safe_r + 0.5 * safe_sigma * safe_sigma) * safe_t
+    ) / vol_sqrt_t
     d2 = d1 - vol_sqrt_t
 
-    k_pv = k_arr * np.exp(-r_arr * np.maximum(t_arr, 0.0))
+    t_nonneg = np.where(t_arr > 0.0, t_arr, 0.0)
+    r_nonneg_t = np.where(t_arr > 0.0, r_arr, 0.0)
+    k_pv = k_arr * np.exp(-r_nonneg_t * t_nonneg)
 
     if opt == "call":
         live_price = s_arr * ndtr(d1) - k_arr * disc_live * ndtr(d2)
@@ -177,15 +188,24 @@ def bs_greeks(
         spot, strike, t_years, rate, sigma, option_type
     )
 
-    live = (t_arr > 0.0) & (sig_arr > 0.0)
+    pos_ts = (t_arr > 0.0) & (sig_arr > 0.0)
+    raw_vol_sqrt_t = np.where(
+        pos_ts,
+        np.where(pos_ts, sig_arr, 0.0) * np.sqrt(np.where(pos_ts, t_arr, 0.0)),
+        0.0,
+    )
+    live = pos_ts & np.isfinite(raw_vol_sqrt_t) & (raw_vol_sqrt_t > _MIN_LIVE_VOL_SQRT_T)
+
     safe_t = np.where(live, t_arr, 1.0)
     safe_sigma = np.where(live, sig_arr, 1.0)
-
+    safe_r = np.where(live, r_arr, 0.0)
     sqrt_t = np.sqrt(safe_t)
-    vol_sqrt_t = safe_sigma * sqrt_t
-    disc_live = np.exp(-r_arr * safe_t)
+    vol_sqrt_t = np.where(live, raw_vol_sqrt_t, 1.0)
+    disc_live = np.exp(-safe_r * safe_t)
 
-    d1 = (np.log(s_arr / k_arr) + (r_arr + 0.5 * safe_sigma * safe_sigma) * safe_t) / vol_sqrt_t
+    d1 = (
+        np.log(s_arr) - np.log(k_arr) + (safe_r + 0.5 * safe_sigma * safe_sigma) * safe_t
+    ) / vol_sqrt_t
     d2 = d1 - vol_sqrt_t
 
     d1_clipped = np.clip(d1, -_PDF_D1_CLIP, _PDF_D1_CLIP)
@@ -195,7 +215,9 @@ def bs_greeks(
         0.0,
     )
 
-    k_pv = k_arr * np.exp(-r_arr * np.maximum(t_arr, 0.0))
+    t_nonneg = np.where(t_arr > 0.0, t_arr, 0.0)
+    r_nonneg_t = np.where(t_arr > 0.0, r_arr, 0.0)
+    k_pv = k_arr * np.exp(-r_nonneg_t * t_nonneg)
     non_live_delta_call = np.where(s_arr > k_pv, 1.0, np.where(s_arr < k_pv, 0.0, 0.5))
 
     ndtr_d1 = ndtr(d1)
@@ -205,7 +227,7 @@ def bs_greeks(
         non_live_price = np.maximum(s_arr - k_pv, 0.0)
         delta = np.where(live, ndtr_d1, non_live_delta_call)
         theta_live = -(s_arr * pdf_d1 * safe_sigma) / (2.0 * sqrt_t) - (
-            r_arr * k_arr * disc_live * ndtr_d2
+            safe_r * k_arr * disc_live * ndtr_d2
         )
     else:
         ndtr_neg_d2 = ndtr(-d2)
@@ -213,11 +235,14 @@ def bs_greeks(
         non_live_price = np.maximum(k_pv - s_arr, 0.0)
         delta = np.where(live, ndtr_d1 - 1.0, non_live_delta_call - 1.0)
         theta_live = -(s_arr * pdf_d1 * safe_sigma) / (2.0 * sqrt_t) + (
-            r_arr * k_arr * disc_live * ndtr_neg_d2
+            safe_r * k_arr * disc_live * ndtr_neg_d2
         )
 
     price = np.where(live, np.maximum(live_price, 0.0), non_live_price)
-    gamma = np.where(live, pdf_d1 / (s_arr * vol_sqrt_t), 0.0)
+    s_vol_sqrt_t = s_arr * vol_sqrt_t
+    gamma_live = live & (s_vol_sqrt_t > 0.0) & np.isfinite(s_vol_sqrt_t)
+    safe_gamma_den = np.where(gamma_live, s_vol_sqrt_t, 1.0)
+    gamma = np.where(gamma_live, pdf_d1 / safe_gamma_den, 0.0)
     vega = np.where(live, s_arr * pdf_d1 * sqrt_t, 0.0)
     theta_per_year = np.where(live, theta_live, 0.0)
 
@@ -243,12 +268,39 @@ def chain_atm_straddle_implied_move_decimal(
     if len(entry_chain) == 0:
         raise ValueError("entry_chain must be non-empty")
 
+    first = entry_chain[0]
     calls_by_strike: dict[float, OptionQuote] = {}
     puts_by_strike: dict[float, OptionQuote] = {}
     for quote in entry_chain:
+        if quote.snapshot != "entry":
+            raise ValueError(
+                f"chain_atm_straddle_implied_move_decimal requires snapshot == 'entry', "
+                f"got {quote.snapshot!r}"
+            )
+        if quote.ticker != first.ticker:
+            raise ValueError(
+                f"Mixed ticker in entry_chain: {first.ticker!r} and {quote.ticker!r}"
+            )
+        if quote.quote_date != first.quote_date:
+            raise ValueError(
+                f"Mixed quote_date in entry_chain: {first.quote_date} and {quote.quote_date}"
+            )
+        if quote.expiration_date != first.expiration_date:
+            raise ValueError(
+                f"Mixed expiration_date in entry_chain: {first.expiration_date} and "
+                f"{quote.expiration_date}"
+            )
         if quote.option_type == "call":
+            if quote.strike_per_share in calls_by_strike:
+                raise ValueError(
+                    f"Duplicate ('call', {quote.strike_per_share}) quote in entry_chain"
+                )
             calls_by_strike[quote.strike_per_share] = quote
         elif quote.option_type == "put":
+            if quote.strike_per_share in puts_by_strike:
+                raise ValueError(
+                    f"Duplicate ('put', {quote.strike_per_share}) quote in entry_chain"
+                )
             puts_by_strike[quote.strike_per_share] = quote
         else:
             raise ValueError(f"Unsupported option_type {quote.option_type!r}")

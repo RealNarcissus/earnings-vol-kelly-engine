@@ -78,7 +78,11 @@ def fit_entry_smile(
         entry_iv30_decimal, "entry_iv30_decimal", strictly_positive=True
     )
 
-    first_dte = entry_chain[0].dte_calendar
+    first = entry_chain[0]
+    first_ticker = first.ticker
+    first_quote_date = first.quote_date
+    first_expiration_date = first.expiration_date
+    first_dte = first.dte_calendar
     by_strike: dict[float, list[float]] = {}
     near_atm_half_spreads: list[float] = []
     all_half_spreads: list[float] = []
@@ -87,6 +91,21 @@ def fit_entry_smile(
         if quote.snapshot != "entry":
             raise ValueError(
                 f"fit_entry_smile requires snapshot == 'entry', got {quote.snapshot!r}"
+            )
+        if quote.ticker != first_ticker:
+            raise ValueError(
+                f"fit_entry_smile requires uniform ticker, got {first_ticker!r} and "
+                f"{quote.ticker!r}"
+            )
+        if quote.quote_date != first_quote_date:
+            raise ValueError(
+                f"fit_entry_smile requires uniform quote_date, got {first_quote_date} and "
+                f"{quote.quote_date}"
+            )
+        if quote.expiration_date != first_expiration_date:
+            raise ValueError(
+                f"fit_entry_smile requires uniform expiration_date, got {first_expiration_date} "
+                f"and {quote.expiration_date}"
             )
         if quote.dte_calendar != first_dte:
             raise ValueError(
@@ -107,43 +126,53 @@ def fit_entry_smile(
     unique_strikes = sorted(by_strike.keys())
     n_unique_strikes = len(unique_strikes)
 
-    if n_unique_strikes >= 3:
+    iv0_entry: float = float(np.clip(iv30, IV_CLIP_MIN, IV_CLIP_MAX))
+    skew_rel_a: float = 0.0
+    curv_rel_b: float = 0.0
+    fit_degree: int = 0
+    fitted = False
+
+    if n_unique_strikes >= 1:
         k_arr = np.log(np.asarray(unique_strikes, dtype=np.float64) / spot)
         iv_arr = np.asarray(
             [sum(by_strike[s]) / len(by_strike[s]) for s in unique_strikes],
             dtype=np.float64,
         )
-        design = np.column_stack((np.ones_like(k_arr), k_arr, k_arr * k_arr))
-        coeffs, *_ = np.linalg.lstsq(design, iv_arr, rcond=None)
-        c0, c1, c2 = float(coeffs[0]), float(coeffs[1]), float(coeffs[2])
-        iv0_entry = float(np.clip(c0, IV_CLIP_MIN, IV_CLIP_MAX))
-        skew_rel_a = c1 / iv0_entry
-        curv_rel_b = c2 / iv0_entry
-        fit_degree = 2
-    elif n_unique_strikes == 2:
-        k_arr = np.log(np.asarray(unique_strikes, dtype=np.float64) / spot)
-        iv_arr = np.asarray(
-            [sum(by_strike[s]) / len(by_strike[s]) for s in unique_strikes],
-            dtype=np.float64,
-        )
-        design = np.column_stack((np.ones_like(k_arr), k_arr))
-        coeffs, *_ = np.linalg.lstsq(design, iv_arr, rcond=None)
-        c0, c1 = float(coeffs[0]), float(coeffs[1])
-        iv0_entry = float(np.clip(c0, IV_CLIP_MIN, IV_CLIP_MAX))
-        skew_rel_a = c1 / iv0_entry
-        curv_rel_b = 0.0
-        fit_degree = 1
-    elif n_unique_strikes == 1:
-        iv_only = sum(by_strike[unique_strikes[0]]) / len(by_strike[unique_strikes[0]])
-        iv0_entry = float(np.clip(iv_only, IV_CLIP_MIN, IV_CLIP_MAX))
-        skew_rel_a = 0.0
-        curv_rel_b = 0.0
-        fit_degree = 0
-    else:
-        iv0_entry = float(np.clip(iv30, IV_CLIP_MIN, IV_CLIP_MAX))
-        skew_rel_a = 0.0
-        curv_rel_b = 0.0
-        fit_degree = 0
+
+        if n_unique_strikes >= 3:
+            design_q = np.column_stack((np.ones_like(k_arr), k_arr, k_arr * k_arr))
+            coeffs_q, *_ = np.linalg.lstsq(design_q, iv_arr, rcond=None)
+            c0, c1, c2 = float(coeffs_q[0]), float(coeffs_q[1]), float(coeffs_q[2])
+            if (
+                all(math.isfinite(c) for c in (c0, c1, c2))
+                and IV_CLIP_MIN <= c0 <= IV_CLIP_MAX
+            ):
+                iv0_entry = c0
+                skew_rel_a = c1 / c0
+                curv_rel_b = c2 / c0
+                fit_degree = 2
+                fitted = True
+
+        if not fitted and n_unique_strikes >= 2:
+            design_l = np.column_stack((np.ones_like(k_arr), k_arr))
+            coeffs_l, *_ = np.linalg.lstsq(design_l, iv_arr, rcond=None)
+            c0, c1 = float(coeffs_l[0]), float(coeffs_l[1])
+            if all(math.isfinite(c) for c in (c0, c1)) and IV_CLIP_MIN <= c0 <= IV_CLIP_MAX:
+                iv0_entry = c0
+                skew_rel_a = c1 / c0
+                curv_rel_b = 0.0
+                fit_degree = 1
+                fitted = True
+
+        if not fitted:
+            nearest_strike = min(
+                unique_strikes, key=lambda s: (abs(math.log(s / spot)), s)
+            )
+            iv_nearest = sum(by_strike[nearest_strike]) / len(by_strike[nearest_strike])
+            iv0_entry = float(np.clip(iv_nearest, IV_CLIP_MIN, IV_CLIP_MAX))
+            skew_rel_a = 0.0
+            curv_rel_b = 0.0
+            fit_degree = 0
 
     if near_atm_half_spreads:
         raw_hs = float(np.median(np.asarray(near_atm_half_spreads, dtype=np.float64)))

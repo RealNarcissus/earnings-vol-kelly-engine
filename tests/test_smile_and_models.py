@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import math
 import warnings
+from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -210,6 +211,45 @@ def test_chain_atm_straddle_implied_move_and_tie_breaking() -> None:
     with pytest.raises(ValueError):
         chain_atm_straddle_implied_move_decimal(chain, True)  # type: ignore[arg-type]
 
+    # Reject snapshot="exit" and duplicate (option_type, strike_per_share)
+    exit_quote = _make_quote(
+        strike=100.0, option_type="call", bid=4.0, ask=4.4, iv=0.4, spot=102.5, snapshot="exit"
+    )
+    with pytest.raises(ValueError, match="snapshot == 'entry'"):
+        chain_atm_straddle_implied_move_decimal([exit_quote, chain[1]], 102.5)
+    with pytest.raises(ValueError, match="Duplicate"):
+        chain_atm_straddle_implied_move_decimal([chain[0], chain[0], chain[1]], 102.5)
+
+
+@pytest.mark.parametrize(
+    ("spot", "strike", "t_years", "rate", "sigma"),
+    [
+        (100.0, 100.0, 1e-200, 0.0, 1e-250),
+        (100.0, 100.0, 1.0 / 365.0, 0.0, 1e-322),
+        (100.0, 100.0, 0.0, -1000.0, 0.3),
+        (1e300, 1e-300, 0.5, 0.05, 0.3),
+    ],
+)
+def test_bs_extreme_numerical_counterexamples_zero_warnings_and_finite(
+    spot: float,
+    strike: float,
+    t_years: float,
+    rate: float,
+    sigma: float,
+) -> None:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for opt in ("call", "put"):
+            p = bs_price(spot, strike, t_years, rate, sigma, opt)
+            g = bs_greeks(spot, strike, t_years, rate, sigma, opt)
+            assert np.all(np.isfinite(p))
+            assert np.all(np.isfinite(g.price))
+            assert np.all(np.isfinite(g.delta))
+            assert np.all(np.isfinite(g.gamma))
+            assert np.all(np.isfinite(g.vega))
+            assert np.all(np.isfinite(g.theta_per_year))
+            np.testing.assert_allclose(p, g.price, rtol=1e-12, atol=1e-12)
+
 
 def test_sigma_t_move_decimal() -> None:
     assert math.isclose(sigma_t_move_decimal(0.50, 0.25), 0.25, rel_tol=1e-12)
@@ -325,6 +365,71 @@ def test_fit_entry_smile_inverted_term_structure_and_spread_clamps() -> None:
     assert m30.term_structure_inverted is True
     assert m30.implied_event_var_decimal == 0.0
     assert math.isclose(m30.implied_diffusive_iv_decimal, 0.40, rel_tol=1e-12)
+
+
+@pytest.mark.parametrize(
+    ("strikes", "ivs"),
+    [
+        ([125.0, 130.0, 135.0], [0.40, 0.52, 0.58]),
+        ([75.0, 80.0, 85.0], [0.65, 0.58, 0.45]),
+        ([125.0, 130.0, 135.0], [0.40, 0.55, 1.00]),
+        ([130.0, 140.0], [0.40, 0.55]),
+    ],
+)
+def test_fit_entry_smile_one_sided_otm_degree_degradation(
+    strikes: list[float],
+    ivs: list[float],
+) -> None:
+    spot = 100.0
+    quotes = [
+        _make_quote(
+            strike=k,
+            option_type="call" if k >= spot else "put",
+            bid=1.0,
+            ask=1.2,
+            iv=iv,
+            spot=spot,
+            dte=4,
+        )
+        for k, iv in zip(strikes, ivs, strict=True)
+    ]
+    model = fit_entry_smile(quotes, spot, entry_iv30_decimal=0.45)
+    assert model.fit_degree < 2
+    assert IV_CLIP_MIN <= model.iv0_entry_decimal <= IV_CLIP_MAX
+    assert math.isfinite(model.skew_rel_a)
+    assert math.isfinite(model.curv_rel_b)
+
+    exit_iv0 = predict_exit_atm_iv(model, exit_dte_calendar=3)
+    exit_grid = evaluate_smile_iv(
+        exit_iv0, model.skew_rel_a, model.curv_rel_b, np.asarray(strikes), spot
+    )
+    assert np.all(np.isfinite(exit_grid))
+    assert np.all(exit_grid <= 2.5)
+
+
+def test_fit_entry_smile_rejects_mismatched_ticker_quote_date_and_expiration() -> None:
+    q1 = _make_quote(strike=100.0, option_type="call", bid=2.0, ask=2.2, iv=0.45, spot=100.0, dte=4)
+    q2_ticker = replace(q1, strike_per_share=105.0, ticker="OTHER")
+    with pytest.raises(ValueError, match="uniform ticker"):
+        fit_entry_smile([q1, q2_ticker], 100.0, 0.40)
+
+    q2_qdate = replace(
+        q1,
+        strike_per_share=105.0,
+        quote_date=q1.quote_date + timedelta(days=1),
+        expiration_date=q1.expiration_date + timedelta(days=1),
+    )
+    with pytest.raises(ValueError, match="uniform quote_date"):
+        fit_entry_smile([q1, q2_qdate], 100.0, 0.40)
+
+    q2_exp = replace(
+        q1,
+        strike_per_share=105.0,
+        expiration_date=q1.expiration_date + timedelta(days=7),
+        dte_calendar=q1.dte_calendar + 7,
+    )
+    with pytest.raises(ValueError, match="uniform expiration_date"):
+        fit_entry_smile([q1, q2_exp], 100.0, 0.40)
 
 
 def test_evaluate_smile_iv_clipping_under_extreme_moves() -> None:
