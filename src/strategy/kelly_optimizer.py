@@ -67,6 +67,7 @@ CANONICAL_STRUCTURES: tuple[str, ...] = (
 )
 
 _WEALTH_DOMAIN_FLOOR: float = 1e-9
+_MAX_CE_LOG_GROWTH: float = 100.0
 
 
 def _require_non_bool_finite(
@@ -432,10 +433,12 @@ class KellyStructureOptimizer:
                 max_risk_cap_dollars=ctx.max_risk_cap_dollars,
                 commission_per_contract_dollars=ctx.commission_per_contract_dollars,
             )
-            worst_grid_loss = max(
-                0.0,
-                float(-min(float(np.min(pnl1_nig)), float(np.min(pnl1_null)))),
-            )
+            active_grid_mins: list[float] = []
+            if w_nig > 0.0:
+                active_grid_mins.append(float(np.min(pnl1_nig)))
+            if w_null > 0.0:
+                active_grid_mins.append(float(np.min(pnl1_null)))
+            worst_grid_loss = max(0.0, -min(active_grid_mins)) if active_grid_mins else 0.0
             effective_unit_loss = max(unit_audit.analytical_max_loss_dollars, worst_grid_loss)
 
             if (
@@ -513,9 +516,10 @@ class KellyStructureOptimizer:
                 )
                 continue
 
-            ce_bps = 10_000.0 * math.expm1(best_g)
+            ce_bps = 10_000.0 * math.expm1(min(best_g, _MAX_CE_LOG_GROWTH))
             exp_pnl = float(q_star) * (
-                w_nig * float(np.mean(pnl1_nig)) + w_null * float(np.mean(pnl1_null))
+                (w_nig * float(np.mean(pnl1_nig)) if w_nig > 0.0 else 0.0)
+                + (w_null * float(np.mean(pnl1_null)) if w_null > 0.0 else 0.0)
             )
             scaled_legs = tuple(replace(leg, contracts=leg.contracts * q_star) for leg in unit_legs)
             scaled_audit = audit_structure_risk(

@@ -113,7 +113,8 @@ def select_directional_strike(
     strictly_below: float | None = None,
 ) -> float | None:
     """Pick available strike minimizing ``(abs(k - target_k), k)`` with strict ordering."""
-    target_k = spot * math.exp(offset_mult * implied_move_decimal)
+    clamped_exp = max(-50.0, min(50.0, offset_mult * implied_move_decimal))
+    target_k = spot * math.exp(clamped_exp)
     candidates = [
         k
         for k in quotes_by_strike
@@ -122,6 +123,12 @@ def select_directional_strike(
     ]
     if not candidates:
         return None
+    hi_k = max(candidates)
+    if target_k >= hi_k:
+        return hi_k
+    lo_k = min(candidates)
+    if target_k <= lo_k:
+        return lo_k
     return min(candidates, key=lambda k: (abs(k - target_k), k))
 
 

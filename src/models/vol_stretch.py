@@ -83,6 +83,19 @@ def compute_vol_stretch(
     ).iv0_entry_decimal
 
     daily_rv, sample_count = compute_trailing_rv20(ctx.price_history, window=w)
+    if not math.isfinite(implied_move_decimal) or implied_move_decimal <= 0.0:
+        rv20_ann = daily_rv * math.sqrt(252.0) if daily_rv is not None else None
+        return VolStretchEstimate(
+            valid=False,
+            daily_rv_decimal=daily_rv,
+            rv20_annualized_decimal=rv20_ann,
+            rv20_sample_count=sample_count,
+            implied_move_decimal=implied_move_decimal,
+            weekly_atm_iv_decimal=weekly_atm_iv_decimal,
+            stretch_rv20=None,
+            skip_reason="implied_move <= 0",
+        )
+
     if daily_rv is None:
         skip_reason = f"< {w + 1} bars" if len(ctx.price_history) < w + 1 else "daily_rv <= 0"
         return VolStretchEstimate(

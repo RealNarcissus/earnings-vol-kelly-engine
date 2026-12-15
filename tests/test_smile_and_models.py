@@ -1018,3 +1018,25 @@ def test_two_component_mixture_quadrature_matches_manual_and_differs_from_collap
     g_col = cfg.kelly_fraction * float(np.mean(np.log(1.0 + q * pnl_col / sleeve)))
     ce_col_bps = 10_000.0 * math.expm1(g_col)
     assert abs(ce_manual_bps - ce_col_bps) > 1.0
+
+
+def test_lazy_exports_continuous_vol_ramp_subprocess_sys_modules_isolation() -> None:
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[1]
+    code = (
+        "import sys; "
+        "import src.strategy.continuous_vol_ramp; "
+        "forbidden = ['src.models.nig_peer', 'src.models.ensemble', 'src.sim']; "
+        "loaded = [m for m in forbidden if m in sys.modules]; "
+        "assert not loaded, f'Unexpectedly loaded modules: {loaded}'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Subprocess failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"

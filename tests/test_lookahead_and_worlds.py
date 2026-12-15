@@ -780,3 +780,339 @@ def test_cv_isolation_and_all_14_structures_risk_invariants_across_4_worlds(
             assert audit.accepted
             assert audit.net_call_contracts >= 0
             assert audit.analytical_max_loss_dollars <= ctx_pit.max_risk_cap_dollars
+
+
+# ---------------------------------------------------------------------------
+# 7. Cold Gate #2 Regression Oracles
+# ---------------------------------------------------------------------------
+
+
+def test_pit_bar_truncation_and_live_production_all_16_quarters() -> None:
+    market = generate_market(GeneratorConfig(world="world_a_full", n_quarters=16, seed=42))
+    bars = to_daily_bars(market.daily_bars)
+    earnings = to_earnings_reports(market.earnings)
+    chains = to_option_quotes(market.option_chains)
+    target_reports = [r for r in earnings if r.role == "target"]
+    assert len(target_reports) == 16
+
+    ramp = ContinuousVolRamp()
+    kelly = KellyStructureOptimizer(KellyConfig(p_null=0.30, n_grid_points=101))
+
+    for rep in target_reports:
+        ctx_full = build_event_context(
+            bars,
+            earnings,
+            chains,
+            target_event_id=rep.event_id,
+            cv_mode="pit",
+            risk_free_rate_decimal=market.config.risk_free_rate,
+        )
+        entry_d = ctx_full.entry_date
+
+        # (a) Truncating daily_bars to <= entry_date MUST be bit-for-bit identical
+        bars_trunc = tuple(b for b in bars if b.trade_date <= entry_d)
+        ctx_bar_trunc = build_event_context(
+            bars_trunc,
+            earnings,
+            chains,
+            target_event_id=rep.event_id,
+            cv_mode="pit",
+            risk_free_rate_decimal=market.config.risk_free_rate,
+        )
+        assert ctx_bar_trunc == ctx_full
+        assert ramp.decide(ctx_bar_trunc) == ramp.decide(ctx_full)
+        assert kelly.decide(ctx_bar_trunc) == kelly.decide(ctx_full)
+
+        # (b) Duplicate post-entry bars must NOT crash cv_mode == "pit"
+        post_bars = [b for b in bars if b.ticker == rep.ticker and b.trade_date > entry_d]
+        if post_bars:
+            bars_dup_post = bars + (post_bars[0],)
+            ctx_dup_post = build_event_context(
+                bars_dup_post,
+                earnings,
+                chains,
+                target_event_id=rep.event_id,
+                cv_mode="pit",
+                risk_free_rate_decimal=market.config.risk_free_rate,
+            )
+            assert ctx_dup_post == ctx_full
+
+        # (c) True live production: truncate BOTH daily_bars and option_chains to <= entry_date
+        chains_trunc = tuple(q for q in chains if q.quote_date <= entry_d)
+        ctx_live = build_event_context(
+            bars_trunc,
+            earnings,
+            chains_trunc,
+            target_event_id=rep.event_id,
+            cv_mode="pit",
+            risk_free_rate_decimal=market.config.risk_free_rate,
+        )
+        assert ctx_live.entry_date == entry_d
+        assert ctx_live.entry_date < ctx_live.exit_date <= ctx_live.expiration_date
+        assert ctx_live.training_observations == ctx_full.training_observations
+        assert ctx_live.peer_reports == ctx_full.peer_reports
+        assert ramp.decide(ctx_live) == ramp.decide(ctx_full)
+        live_kelly_dec = kelly.decide(ctx_live)
+        assert math.isfinite(live_kelly_dec.ce_log_wealth_bps)
+
+
+def test_p_null_boundary_invariance_to_zero_weight_component(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.strategy.kelly_optimizer as kelly_mod
+    from src.models.ensemble import build_signal_forecast as real_build_signal_forecast
+
+    # Cold Gate #2 exact p_null == 1.0 counterexample:
+    # rich iv=1.20, 25% half-spread, exit_dte=6, $100k bankroll, x=0.0 vs x=50.0
+    entry_date = date(2025, 7, 7)
+    exit_date = date(2025, 7, 8)
+    exp_date = date(2025, 7, 14)  # exit_dte = 6
+    spot = 100.0
+    iv30 = 0.45
+    dte = (exp_date - entry_date).days  # 7
+
+    closes = [100.0 * math.exp(0.015 * ((-1) ** i)) for i in range(25)]
+    closes[-1] = spot
+    bars = tuple(
+        DailyBar(
+            ticker="INV",
+            trade_date=entry_date - timedelta(days=len(closes) - 1 - idx),
+            open_per_share=c,
+            high_per_share=c * 1.01,
+            low_per_share=c * 0.99,
+            close_per_share=c,
+            volume_shares=1_000_000,
+            iv30_decimal=iv30,
+        )
+        for idx, c in enumerate(closes)
+    )
+    strikes = [65.0, 75.0, 85.0, 90.0, 95.0, 100.0, 105.0, 110.0, 115.0, 125.0, 135.0]
+    chain: list[OptionQuote] = []
+    for k in strikes:
+        for opt in ("call", "put"):
+            mid = float(bs_price(spot, k, dte / 365.0, 0.045, 1.20, opt))
+            hs = mid * 0.25
+            chain.append(
+                OptionQuote(
+                    ticker="INV",
+                    quote_date=entry_date,
+                    expiration_date=exp_date,
+                    snapshot="entry",
+                    option_type=opt,
+                    strike_per_share=k,
+                    bid_per_share=max(0.0, mid - hs),
+                    ask_per_share=mid + hs,
+                    iv_decimal=1.20,
+                    underlying_spot_per_share=spot,
+                    dte_calendar=dte,
+                )
+            )
+
+    ctx = EventContext(
+        event_id="INV_2025Q2",
+        ticker="INV",
+        fiscal_quarter="2025Q2",
+        report_date=entry_date,
+        report_session="AMC",
+        entry_date=entry_date,
+        exit_date=exit_date,
+        expiration_date=exp_date,
+        entry_spot_per_share=spot,
+        entry_iv30_decimal=iv30,
+        price_history=bars,
+        entry_chain=tuple(chain),
+        peer_reports=(),
+        training_observations=(),
+        bankroll_dollars=100_000.0,
+    )
+
+    opt_null = KellyStructureOptimizer(
+        KellyConfig(p_null=1.0, min_edge_bps=0.0, n_grid_points=101)
+    )
+    d_x0 = opt_null.decide(ctx, override_signal_x=0.0)
+    d_x50 = opt_null.decide(ctx, override_signal_x=50.0)
+
+    assert d_x0.structure_name == d_x50.structure_name
+    assert d_x0.quantity_units == d_x50.quantity_units
+    assert d_x0.legs == d_x50.legs
+    assert math.isclose(
+        d_x0.ce_log_wealth_bps, d_x50.ce_log_wealth_bps, rel_tol=1e-12, abs_tol=1e-12
+    )
+    assert math.isclose(
+        d_x0.expected_pnl_dollars, d_x50.expected_pnl_dollars, rel_tol=1e-12, abs_tol=1e-12
+    )
+
+    # Symmetrically: p_null == 0.0 MUST be invariant to null_scale
+    opt_nig = KellyStructureOptimizer(KellyConfig(p_null=0.0, min_edge_bps=0.0, n_grid_points=101))
+    d_base = opt_nig.decide(ctx, override_signal_x=1.5)
+
+    def _huge_null_forecast(*args: object, **kwargs: object) -> object:
+        f, v = real_build_signal_forecast(*args, **kwargs)  # type: ignore[arg-type]
+        return replace(f, null_scale=5.0), v
+
+    monkeypatch.setattr(kelly_mod, "build_signal_forecast", _huge_null_forecast)
+    d_huge_null = opt_nig.decide(ctx, override_signal_x=1.5)
+
+    assert d_base.structure_name == d_huge_null.structure_name
+    assert d_base.quantity_units == d_huge_null.quantity_units
+    assert d_base.legs == d_huge_null.legs
+    assert math.isclose(
+        d_base.ce_log_wealth_bps, d_huge_null.ce_log_wealth_bps, rel_tol=1e-12, abs_tol=1e-12
+    )
+    assert math.isclose(
+        d_base.expected_pnl_dollars,
+        d_huge_null.expected_pnl_dollars,
+        rel_tol=1e-12,
+        abs_tol=1e-12,
+    )
+
+
+def test_numerical_domain_and_overflow_guards_cold_gate_2() -> None:
+    from src.models.ensemble import build_signal_forecast
+    from src.strategy.continuous_vol_ramp import (
+        index_entry_chain_by_strike,
+        select_directional_strike,
+    )
+
+    entry_date = date(2025, 8, 4)
+    exit_date = date(2025, 8, 5)
+    exp_date = date(2025, 8, 8)
+    spot = 100.0
+    iv30 = 0.40
+    dte = (exp_date - entry_date).days
+
+    closes = [100.0 * math.exp(0.012 * ((-1) ** i)) for i in range(25)]
+    closes[-1] = spot
+    bars = tuple(
+        DailyBar(
+            ticker="OVF",
+            trade_date=entry_date - timedelta(days=len(closes) - 1 - idx),
+            open_per_share=c,
+            high_per_share=c * 1.01,
+            low_per_share=c * 0.99,
+            close_per_share=c,
+            volume_shares=1_000_000,
+            iv30_decimal=iv30,
+        )
+        for idx, c in enumerate(closes)
+    )
+
+    # (1) bid = ask = 0 ATM straddle -> implied_move == 0
+    strikes = [85.0, 90.0, 95.0, 100.0, 105.0, 110.0, 115.0]
+    zero_atm_chain: list[OptionQuote] = []
+    for k in strikes:
+        for opt in ("call", "put"):
+            if k == 100.0:
+                bid, ask = 0.0, 0.0
+            else:
+                mid = float(bs_price(spot, k, dte / 365.0, 0.045, 0.60, opt))
+                bid, ask = max(0.0, mid * 0.95), mid * 1.05
+            zero_atm_chain.append(
+                OptionQuote(
+                    ticker="OVF",
+                    quote_date=entry_date,
+                    expiration_date=exp_date,
+                    snapshot="entry",
+                    option_type=opt,
+                    strike_per_share=k,
+                    bid_per_share=bid,
+                    ask_per_share=ask,
+                    iv_decimal=0.60,
+                    underlying_spot_per_share=spot,
+                    dte_calendar=dte,
+                )
+            )
+
+    ctx_zero_atm = EventContext(
+        event_id="OVF_ZERO_ATM",
+        ticker="OVF",
+        fiscal_quarter="2025Q2",
+        report_date=entry_date,
+        report_session="AMC",
+        entry_date=entry_date,
+        exit_date=exit_date,
+        expiration_date=exp_date,
+        entry_spot_per_share=spot,
+        entry_iv30_decimal=iv30,
+        price_history=bars,
+        entry_chain=tuple(zero_atm_chain),
+        peer_reports=(),
+        training_observations=(),
+    )
+    forecast, vol_est = build_signal_forecast(ctx_zero_atm)
+    assert vol_est.valid is False
+    assert vol_est.skip_reason == "implied_move <= 0"
+    assert forecast.stretch_rv20 >= 1e-6
+
+    ramp_dec = ContinuousVolRamp().decide(ctx_zero_atm)
+    assert ramp_dec.structure_name == "NO_TRADE"
+    assert "implied_move <= 0" in ramp_dec.rationale
+
+    kelly_zero_dec = KellyStructureOptimizer(
+        KellyConfig(p_null=0.30, n_grid_points=51)
+    ).decide(ctx_zero_atm)
+    assert math.isfinite(kelly_zero_dec.ce_log_wealth_bps)
+
+    # (2) Extreme zero-max-loss credit arbitrage with kelly_fraction=1.0 & huge credit/bankroll
+    huge_arb_chain: list[OptionQuote] = []
+    for k in strikes:
+        for opt in ("call", "put"):
+            if opt == "call" and k == 100.0:
+                bid, ask = 0.05, 0.10
+            elif opt == "call" and k > 100.0:
+                bid, ask = 500.0, 501.0
+            else:
+                mid = float(bs_price(spot, k, dte / 365.0, 0.045, 0.60, opt))
+                bid, ask = max(0.0, mid * 0.95), max(0.02, mid * 1.05)
+            huge_arb_chain.append(
+                OptionQuote(
+                    ticker="OVF",
+                    quote_date=entry_date,
+                    expiration_date=exp_date,
+                    snapshot="entry",
+                    option_type=opt,
+                    strike_per_share=k,
+                    bid_per_share=bid,
+                    ask_per_share=ask,
+                    iv_decimal=0.60,
+                    underlying_spot_per_share=spot,
+                    dte_calendar=dte,
+                )
+            )
+    ctx_huge_arb = EventContext(
+        event_id="OVF_HUGE_ARB",
+        ticker="OVF",
+        fiscal_quarter="2025Q2",
+        report_date=entry_date,
+        report_session="AMC",
+        entry_date=entry_date,
+        exit_date=exit_date,
+        expiration_date=exp_date,
+        entry_spot_per_share=spot,
+        entry_iv30_decimal=iv30,
+        price_history=bars,
+        entry_chain=tuple(huge_arb_chain),
+        peer_reports=(),
+        training_observations=(),
+        bankroll_dollars=10.0,
+    )
+    opt_full = KellyStructureOptimizer(
+        KellyConfig(p_null=0.30, kelly_fraction=1.0, max_units_cap=200, n_grid_points=51)
+    )
+    arb_dec = opt_full.decide(ctx_huge_arb)
+    assert math.isfinite(arb_dec.ce_log_wealth_bps)
+    assert math.isfinite(arb_dec.expected_pnl_dollars)
+    if arb_dec.structure_name != "NO_TRADE":
+        assert audit_structure_risk(
+            arb_dec.legs,
+            max_risk_cap_dollars=ctx_huge_arb.max_risk_cap_dollars,
+            commission_per_contract_dollars=ctx_huge_arb.commission_per_contract_dollars,
+            strict=True,
+        ).accepted
+
+    # (3) Huge implied_move_decimal = 1000.0 in select_directional_strike without OverflowError
+    calls, puts = index_entry_chain_by_strike(zero_atm_chain)
+    k_up = select_directional_strike(calls, spot, 1000.0, +0.5, strictly_above=100.0)
+    k_dn = select_directional_strike(puts, spot, 1000.0, -0.5, strictly_below=100.0)
+    assert k_up == 115.0
+    assert k_dn == 85.0
