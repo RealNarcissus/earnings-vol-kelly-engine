@@ -531,10 +531,16 @@ def test_pit_smile_exit_pricing_on_synthetic_market_chains() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_ast_isolation_no_src_sim_imports_in_pricing_and_risk() -> None:
+def test_ast_isolation_no_src_sim_or_research_imports_and_model_free_ramp() -> None:
     repo_root = Path(__file__).resolve().parents[1]
-    target_dirs = [repo_root / "src" / "pricing", repo_root / "src" / "risk"]
+    target_dirs = [
+        repo_root / "src" / "pricing",
+        repo_root / "src" / "risk",
+        repo_root / "src" / "models",
+        repo_root / "src" / "strategy",
+    ]
 
+    forbidden_prefixes = ("src.sim", "research")
     checked_files: list[Path] = []
     for directory in target_dirs:
         assert directory.is_dir(), f"Expected directory {directory}"
@@ -544,13 +550,471 @@ def test_ast_isolation_no_src_sim_imports_in_pricing_and_risk() -> None:
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
-                        assert not (
-                            alias.name == "src.sim" or alias.name.startswith("src.sim.")
-                        ), f"Forbidden import {alias.name!r} in {py_file}"
+                        for prefix in forbidden_prefixes:
+                            assert not (
+                                alias.name == prefix or alias.name.startswith(f"{prefix}.")
+                            ), f"Forbidden import {alias.name!r} in {py_file}"
                 elif isinstance(node, ast.ImportFrom):
                     mod = node.module or ""
-                    assert not (
-                        mod == "src.sim" or mod.startswith("src.sim.")
-                    ), f"Forbidden from-import {mod!r} in {py_file}"
+                    for prefix in forbidden_prefixes:
+                        assert not (
+                            mod == prefix or mod.startswith(f"{prefix}.")
+                        ), f"Forbidden from-import {mod!r} in {py_file}"
 
-    assert len(checked_files) >= 5
+    assert len(checked_files) >= 12
+
+    # Strict model-free isolation for continuous_vol_ramp.py
+    ramp_file = repo_root / "src" / "strategy" / "continuous_vol_ramp.py"
+    ramp_tree = ast.parse(ramp_file.read_text(encoding="utf-8"), filename=str(ramp_file))
+    ramp_forbidden = ("src.models.nig_peer", "src.models.ensemble", "nig_peer", "ensemble")
+    for node in ast.walk(ramp_tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name != "src.models", (
+                    f"continuous_vol_ramp.py must not import src.models package: {alias.name!r}"
+                )
+                for bad in ramp_forbidden:
+                    assert bad not in alias.name, (
+                        f"Forbidden model import {alias.name!r} in continuous_vol_ramp.py"
+                    )
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            assert mod != "src.models", (
+                "continuous_vol_ramp.py must import src.models.vol_stretch directly, not src.models"
+            )
+            for bad in ramp_forbidden:
+                assert bad not in mod, (
+                    f"Forbidden model from-import {mod!r} in continuous_vol_ramp.py"
+                )
+            for alias in node.names:
+                for bad in ("nig_peer", "ensemble"):
+                    assert bad not in alias.name, (
+                        f"Forbidden imported symbol {alias.name!r} in continuous_vol_ramp.py"
+                    )
+
+
+# ---------------------------------------------------------------------------
+# Slice 3: vol_stretch, nig_peer, and two-component mixture quadrature tests
+# ---------------------------------------------------------------------------
+
+
+def _make_daily_bars(
+    closes: list[float],
+    *,
+    ticker: str = "TEST",
+    start_date: date = date(2025, 1, 2),
+    gap_step_days: int = 1,
+    iv30: float = 0.40,
+) -> tuple[Any, ...]:
+    from src.schemas import DailyBar
+
+    bars = []
+    cur = start_date
+    for c in closes:
+        bars.append(
+            DailyBar(
+                ticker=ticker,
+                trade_date=cur,
+                open_per_share=c,
+                high_per_share=c * 1.01,
+                low_per_share=c * 0.99,
+                close_per_share=c,
+                volume_shares=1_000_000,
+                iv30_decimal=iv30,
+            )
+        )
+        cur = cur + timedelta(days=gap_step_days)
+    return tuple(bars)
+
+
+def _make_simple_ctx(
+    *,
+    closes: list[float],
+    spot: float = 100.0,
+    dte: int = 3,
+    exit_dte: int = 2,
+    straddle_iv: float = 0.70,
+    iv30: float = 0.40,
+    peer_reports: tuple[Any, ...] = (),
+    training_observations: tuple[Any, ...] = (),
+) -> Any:
+    from src.schemas import EventContext
+
+    bars = _make_daily_bars(closes, iv30=iv30)
+    entry_date = bars[-1].trade_date
+    exit_date = entry_date + timedelta(days=max(1, dte - exit_dte))
+    exp_date = entry_date + timedelta(days=dte)
+    if exit_date > exp_date:
+        exit_date = exp_date
+    strikes = [80.0, 85.0, 90.0, 95.0, 100.0, 105.0, 110.0, 115.0, 120.0]
+    chain: list[OptionQuote] = []
+    for k in strikes:
+        for opt in ("call", "put"):
+            mid = float(bs_price(spot, k, dte / 365.0, 0.045, straddle_iv, opt))
+            hs = max(0.01, mid * 0.03)
+            chain.append(
+                OptionQuote(
+                    ticker="TEST",
+                    quote_date=entry_date,
+                    expiration_date=exp_date,
+                    snapshot="entry",
+                    option_type=opt,
+                    strike_per_share=k,
+                    bid_per_share=max(0.0, mid - hs),
+                    ask_per_share=mid + hs,
+                    iv_decimal=straddle_iv,
+                    underlying_spot_per_share=spot,
+                    dte_calendar=dte,
+                )
+            )
+    return EventContext(
+        event_id="TEST_2025Q1",
+        ticker="TEST",
+        fiscal_quarter="2025Q1",
+        report_date=entry_date,
+        report_session="AMC",
+        entry_date=entry_date,
+        exit_date=exit_date,
+        expiration_date=exp_date,
+        entry_spot_per_share=spot,
+        entry_iv30_decimal=iv30,
+        price_history=bars,
+        entry_chain=tuple(chain),
+        peer_reports=peer_reports,
+        training_observations=training_observations,
+    )
+
+
+def test_vol_stretch_exact_dt1_rms_skips_and_dte_invariance() -> None:
+    from src.models.vol_stretch import compute_trailing_rv20, compute_vol_stretch
+
+    # Exact dt = 1 RMS RV_20 over 21 bars, invariant to calendar spacing (holiday gaps)
+    rng = np.random.default_rng(123)
+    log_rets = rng.normal(0.0, 0.02, size=20)
+    closes = [100.0]
+    for r in log_rets:
+        closes.append(closes[-1] * math.exp(float(r)))
+    # Rescale so final close is 100.0 (preserves log returns)
+    scale = 100.0 / closes[-1]
+    closes = [c * scale for c in closes]
+
+    bars_1d = _make_daily_bars(closes, gap_step_days=1)
+    bars_3d = _make_daily_bars(closes, gap_step_days=3)
+    expected_daily_rv = float(np.sqrt(np.mean(log_rets * log_rets)))
+
+    rv_1d, count_1d = compute_trailing_rv20(bars_1d, window=20)
+    rv_3d, count_3d = compute_trailing_rv20(bars_3d, window=20)
+    assert rv_1d is not None and rv_3d is not None
+    assert count_1d == 20 and count_3d == 20
+    assert math.isclose(rv_1d, expected_daily_rv, rel_tol=1e-12)
+    assert math.isclose(rv_3d, expected_daily_rv, rel_tol=1e-12)
+
+    # < 21 bars -> valid=False with "< 21 bars"
+    short_ctx = _make_simple_ctx(closes=closes[-20:], spot=100.0)
+    est_short = compute_vol_stretch(short_ctx, window=20)
+    assert est_short.valid is False
+    assert est_short.daily_rv_decimal is None
+    assert est_short.stretch_rv20 is None
+    assert est_short.rv20_sample_count == 19
+    assert est_short.skip_reason == "< 21 bars"
+
+    # Constant prices -> daily_rv == 0 -> valid=False with "daily_rv <= 0"
+    flat_ctx = _make_simple_ctx(closes=[100.0] * 25, spot=100.0)
+    est_flat = compute_vol_stretch(flat_ctx, window=20)
+    assert est_flat.valid is False
+    assert est_flat.daily_rv_decimal is None
+    assert est_flat.stretch_rv20 is None
+    assert est_flat.skip_reason == "daily_rv <= 0"
+
+    # DTE invariance: holding implied_move constant across 1, 2, 3 DTE -> identical stretch_rv20
+    target_sigma_t = 0.06
+    stretches = []
+    for dte in (1, 2, 3):
+        iv_for_dte = target_sigma_t / math.sqrt(dte / 365.0)
+        ctx = _make_simple_ctx(
+            closes=closes,
+            spot=100.0,
+            dte=dte,
+            exit_dte=max(0, dte - 1),
+            straddle_iv=iv_for_dte,
+        )
+        est = compute_vol_stretch(ctx, window=20)
+        assert est.valid is True and est.stretch_rv20 is not None
+        stretches.append(est.stretch_rv20)
+    assert math.isclose(stretches[0], stretches[1], rel_tol=1e-3)
+    assert math.isclose(stretches[1], stretches[2], rel_tol=1e-3)
+
+
+def test_nig_peer_exact_conjugate_updates_null_scale_and_monotonicity() -> None:
+    from src.models.nig_peer import (
+        NIGPrior,
+        compute_raw_peer_composite,
+        fit_nig_posterior,
+        predict_nig_mixture,
+    )
+    from src.schemas import EarningsReport, HistoricalEventRecord
+
+    def _peer(
+        ev_id: str,
+        ticker: str,
+        role: str,
+        eps_s: float,
+        rev_s: float,
+        guide_s: float | None,
+        rep_date: date,
+    ) -> EarningsReport:
+        return EarningsReport(
+            event_id=ev_id,
+            ticker=ticker,
+            role=role,  # type: ignore[arg-type]
+            fiscal_quarter="2024Q1",
+            report_date=rep_date,
+            session="BMO",
+            eps_estimate_per_share=1.0,
+            eps_actual_per_share=1.0 + eps_s,
+            revenue_estimate_millions=100.0,
+            revenue_actual_millions=100.0 * (1.0 + rev_s),
+            guidance_estimate_millions=100.0 if guide_s is not None else None,
+            guidance_actual_millions=100.0 * (1.0 + guide_s) if guide_s is not None else None,
+        )
+
+    # peer_primary selection, fallback, and empty
+    assert compute_raw_peer_composite(()) == 0.0
+    p_prim = _peer("P1", "PA", "peer_primary", 0.06, 0.03, 0.09, date(2024, 1, 5))
+    p_sec = _peer("P2", "PB", "peer_secondary", -0.20, -0.20, None, date(2024, 1, 5))
+    assert math.isclose(compute_raw_peer_composite([p_prim, p_sec]), 0.06, rel_tol=1e-12)
+    assert math.isclose(compute_raw_peer_composite([p_sec]), -0.20, rel_tol=1e-12)
+
+    prior = NIGPrior(
+        beta0=0.0,
+        kappa0=4.0,
+        nu0=4.0,
+        s0=0.075,
+        composite_scale_prior=0.05,
+        composite_scale_nu0=4.0,
+    )
+
+    # Build 15 synthetic historical observations; verify hand-derived formulas at n=0,1,5,15
+    rng = np.random.default_rng(99)
+    all_obs: list[HistoricalEventRecord] = []
+    for i in range(15):
+        ed = date(2021, 1, 10) + timedelta(days=90 * i)
+        xd = ed + timedelta(days=1)
+        c_i = float(rng.normal(0.0, 0.06))
+        r_i = 0.04 * (c_i / 0.05) + float(rng.normal(0.0, 0.05))
+        rep = _peer(f"PEER_{i}", "PA", "peer_primary", c_i, c_i, c_i, ed - timedelta(days=2))
+        all_obs.append(
+            HistoricalEventRecord(
+                event_id=f"TGT_{i}",
+                ticker="TGT",
+                fiscal_quarter=f"Q{i}",
+                entry_date=ed,
+                exit_date=xd,
+                entry_spot_per_share=100.0,
+                exit_spot_per_share=100.0 * math.exp(r_i),
+                peer_reports=(rep,),
+            )
+        )
+
+    for n in (0, 1, 5, 15):
+        sub = all_obs[:n]
+        post = fit_nig_posterior(sub, prior=prior)
+        c_vals = [compute_raw_peer_composite(o.peer_reports) for o in sub]
+        r_vals = [o.realized_log_return for o in sub]
+        exp_rms = math.sqrt(
+            (
+                prior.composite_scale_nu0 * prior.composite_scale_prior**2
+                + sum(c * c for c in c_vals)
+            )
+            / (prior.composite_scale_nu0 + n)
+        )
+        x_vals = [c / exp_rms for c in c_vals]
+        exp_kappa = prior.kappa0 + sum(x * x for x in x_vals)
+        exp_beta = (
+            prior.kappa0 * prior.beta0
+            + sum(x * r for x, r in zip(x_vals, r_vals, strict=True))
+        ) / exp_kappa
+        exp_nu = prior.nu0 + n
+        exp_sse = (
+            prior.nu0 * prior.s0**2
+            + sum((r - exp_beta * x) ** 2 for x, r in zip(x_vals, r_vals, strict=True))
+            + prior.kappa0 * (exp_beta - prior.beta0) ** 2
+        )
+        exp_s = math.sqrt(exp_sse / exp_nu)
+        exp_null_s = math.sqrt((prior.nu0 * prior.s0**2 + sum(r * r for r in r_vals)) / exp_nu)
+
+        assert post.n_obs == n
+        assert math.isclose(post.composite_rms_scale, exp_rms, rel_tol=1e-12)
+        assert math.isclose(post.kappa_n, exp_kappa, rel_tol=1e-12)
+        assert math.isclose(post.beta_n, exp_beta, rel_tol=1e-12)
+        assert math.isclose(post.nu_n, exp_nu, rel_tol=1e-12)
+        assert math.isclose(post.s_n, exp_s, rel_tol=1e-12)
+        assert math.isclose(post.null_scale, exp_null_s, rel_tol=1e-12)
+        assert math.isclose(post.null_df, exp_nu, rel_tol=1e-12)
+
+    # PIT RMS scaling invariance: scaling raw surprises & prior scale by 3x preserves posterior
+    post_base = fit_nig_posterior(all_obs, prior=prior)
+    scaled_obs = []
+    for o in all_obs:
+        r0 = o.peer_reports[0]
+        c_scaled = 3.0 * r0.eps_surprise_decimal
+        rep_s = _peer(r0.event_id, r0.ticker, r0.role, c_scaled, c_scaled, c_scaled, r0.report_date)
+        scaled_obs.append(replace(o, peer_reports=(rep_s,)))
+    prior_scaled = replace(prior, composite_scale_prior=3.0 * prior.composite_scale_prior)
+    post_scaled = fit_nig_posterior(scaled_obs, prior=prior_scaled)
+    assert math.isclose(
+        post_scaled.composite_rms_scale, 3.0 * post_base.composite_rms_scale, rel_tol=1e-12
+    )
+    assert math.isclose(post_scaled.beta_n, post_base.beta_n, rel_tol=1e-12)
+    assert math.isclose(post_scaled.kappa_n, post_base.kappa_n, rel_tol=1e-12)
+    assert math.isclose(post_scaled.s_n, post_base.s_n, rel_tol=1e-12)
+
+    # Strict leverage monotonicity in |x| and stability at x = ±50
+    xs = [0.0, 0.5, 1.5, 3.0, 10.0, 50.0]
+    scales = [
+        predict_nig_mixture(post_base, (), p_null=0.30, override_signal_x=x).nig_scale
+        for x in xs
+    ]
+    for a, b in zip(scales, scales[1:], strict=False):
+        assert b > a
+
+    for ext_x in (-50.0, 50.0):
+        pred = predict_nig_mixture(post_base, (), p_null=0.30, override_signal_x=ext_x)
+        assert math.isfinite(pred.nig_mean)
+        assert math.isfinite(pred.nig_scale) and pred.nig_scale > 0.0
+        assert pred.null_mean == 0.0
+
+
+def test_two_component_mixture_quadrature_matches_manual_and_differs_from_collapsed_t() -> None:
+    from scipy import stats
+
+    from src.risk import evaluate_mark_to_market_pnl_grid
+    from src.schemas import EarningsReport, HistoricalEventRecord
+    from src.strategy.kelly_optimizer import KellyConfig, KellyStructureOptimizer
+
+    # Construct strong positive NIG posterior + strong positive signal x
+    obs: list[HistoricalEventRecord] = []
+    for i in range(10):
+        ed = date(2022, 1, 10) + timedelta(days=90 * i)
+        xd = ed + timedelta(days=1)
+        sign = 1.0 if i % 2 == 0 else -1.0
+        c_i = 0.08 * sign
+        r_i = 0.09 * sign
+        rep = EarningsReport(
+            event_id=f"P_{i}",
+            ticker="PEER",
+            role="peer_primary",
+            fiscal_quarter=f"Q{i}",
+            report_date=ed - timedelta(days=2),
+            session="BMO",
+            eps_estimate_per_share=1.0,
+            eps_actual_per_share=1.0 + c_i,
+            revenue_estimate_millions=100.0,
+            revenue_actual_millions=100.0 * (1.0 + c_i),
+        )
+        obs.append(
+            HistoricalEventRecord(
+                event_id=f"H_{i}",
+                ticker="TEST",
+                fiscal_quarter=f"Q{i}",
+                entry_date=ed,
+                exit_date=xd,
+                entry_spot_per_share=100.0,
+                exit_spot_per_share=100.0 * math.exp(r_i),
+                peer_reports=(rep,),
+            )
+        )
+
+    closes = [100.0 * math.exp(0.01 * ((-1) ** i)) for i in range(25)]
+    closes[-1] = 100.0
+    ctx = _make_simple_ctx(
+        closes=closes,
+        spot=100.0,
+        dte=4,
+        exit_dte=3,
+        straddle_iv=0.60,
+        iv30=0.40,
+        training_observations=tuple(obs),
+    )
+
+    cfg = KellyConfig(p_null=0.40, kelly_fraction=0.25, n_grid_points=201, min_edge_bps=0.0)
+    opt = KellyStructureOptimizer(cfg)
+    forecast, evals = opt.evaluate_all_structures(ctx, override_signal_x=2.5)
+    call_eval = next(e for e in evals if e.structure_name == "long_atm_call")
+    assert call_eval.optimal_units > 0
+
+    # Manual exact two-component mixture quadrature
+    smile = fit_entry_smile(ctx.entry_chain, ctx.entry_spot_per_share, ctx.entry_iv30_decimal)
+    u = (np.arange(cfg.n_grid_points, dtype=np.float64) + 0.5) / float(cfg.n_grid_points)
+    r_nig = np.clip(
+        forecast.nig_mean + forecast.nig_scale * stats.t.ppf(u, df=forecast.nig_df),
+        -cfg.log_return_clip,
+        cfg.log_return_clip,
+    )
+    r_null = np.clip(
+        forecast.null_mean + forecast.null_scale * stats.t.ppf(u, df=forecast.null_df),
+        -cfg.log_return_clip,
+        cfg.log_return_clip,
+    )
+    leg = call_eval.unit_legs[0]
+    b_nig, a_nig, _ = price_exit_option_grid(
+        smile,
+        leg.option_type,
+        leg.strike_per_share,
+        ctx.entry_spot_per_share * np.exp(r_nig),
+        ctx.exit_dte_calendar,
+        ctx.risk_free_rate_decimal,
+    )
+    b_null, a_null, _ = price_exit_option_grid(
+        smile,
+        leg.option_type,
+        leg.strike_per_share,
+        ctx.entry_spot_per_share * np.exp(r_null),
+        ctx.exit_dte_calendar,
+        ctx.risk_free_rate_decimal,
+    )
+    pnl_nig = evaluate_mark_to_market_pnl_grid(
+        call_eval.unit_legs,
+        b_nig[None, :],
+        a_nig[None, :],
+        commission_per_contract_dollars=ctx.commission_per_contract_dollars,
+    )
+    pnl_null = evaluate_mark_to_market_pnl_grid(
+        call_eval.unit_legs,
+        b_null[None, :],
+        a_null[None, :],
+        commission_per_contract_dollars=ctx.commission_per_contract_dollars,
+    )
+
+    q = call_eval.optimal_units
+    sleeve = cfg.kelly_fraction * ctx.bankroll_dollars
+    g_manual = cfg.kelly_fraction * (
+        (1.0 - cfg.p_null) * float(np.mean(np.log(1.0 + q * pnl_nig / sleeve)))
+        + cfg.p_null * float(np.mean(np.log(1.0 + q * pnl_null / sleeve)))
+    )
+    ce_manual_bps = 10_000.0 * math.expm1(g_manual)
+    assert math.isclose(call_eval.ce_log_wealth_bps, ce_manual_bps, rel_tol=1e-10, abs_tol=1e-10)
+
+    # Compare against collapsed single Student-t centered at mixture_mean -> must differ materially
+    r_collapsed = np.clip(
+        forecast.mixture_mean + forecast.nig_scale * stats.t.ppf(u, df=forecast.nig_df),
+        -cfg.log_return_clip,
+        cfg.log_return_clip,
+    )
+    b_col, a_col, _ = price_exit_option_grid(
+        smile,
+        leg.option_type,
+        leg.strike_per_share,
+        ctx.entry_spot_per_share * np.exp(r_collapsed),
+        ctx.exit_dte_calendar,
+        ctx.risk_free_rate_decimal,
+    )
+    pnl_col = evaluate_mark_to_market_pnl_grid(
+        call_eval.unit_legs,
+        b_col[None, :],
+        a_col[None, :],
+        commission_per_contract_dollars=ctx.commission_per_contract_dollars,
+    )
+    g_col = cfg.kelly_fraction * float(np.mean(np.log(1.0 + q * pnl_col / sleeve)))
+    ce_col_bps = 10_000.0 * math.expm1(g_col)
+    assert abs(ce_manual_bps - ce_col_bps) > 1.0

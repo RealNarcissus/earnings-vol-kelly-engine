@@ -1,0 +1,627 @@
+"""Null-shrunk fractional-Kelly options structure optimizer over 14 defined-risk structures.
+
+Zero imports from ``src.sim`` or ``research`` and zero hardcoded DGP constants.
+Evaluates expected log-wealth under the exact two-component Student-t mixture
+``(1 - p_null) * NIG + p_null * Null`` using separate quantile grids and
+point-in-time smile exit pricing, then selects the optimal defined-risk structure
+and integer contract multiplier via exact discrete concave search.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+
+import numpy as np
+from scipy import stats
+
+from src.models.ensemble import build_signal_forecast
+from src.models.nig_peer import NIGPrior
+from src.pricing import (
+    SmileModel,
+    chain_atm_straddle_implied_move_decimal,
+    fit_entry_smile,
+    price_exit_option_grid,
+)
+from src.risk import (
+    audit_structure_risk,
+    evaluate_mark_to_market_pnl_grid,
+    scale_legs_to_risk_cap,
+)
+from src.schemas import (
+    EventContext,
+    OptionLeg,
+    OptionQuote,
+    OptionType,
+    SignalForecast,
+    TradeDecision,
+)
+from src.strategy.continuous_vol_ramp import (
+    build_long_otm_strangle,
+    build_short_iron_condor,
+    index_entry_chain_by_strike,
+    quote_to_leg,
+    select_anchor_strike,
+    select_directional_strike,
+)
+
+CANONICAL_STRUCTURES: tuple[str, ...] = (
+    # Bullish (5)
+    "long_atm_call",
+    "long_otm_call",
+    "bull_call_spread_atm",
+    "bull_call_spread_wide",
+    "bull_put_spread",
+    # Bearish (5)
+    "long_atm_put",
+    "long_otm_put",
+    "bear_put_spread_atm",
+    "bear_put_spread_wide",
+    "bear_call_spread",
+    # Neutral / Vol (4)
+    "long_atm_straddle",
+    "long_otm_strangle",
+    "short_iron_condor",
+    "short_iron_butterfly",
+)
+
+_WEALTH_DOMAIN_FLOOR: float = 1e-9
+
+
+def _require_non_bool_finite(
+    value: object,
+    name: str,
+    *,
+    strictly_positive: bool = False,
+    non_negative: bool = False,
+) -> float:
+    if isinstance(value, (bool, np.bool_, str, bytes, bytearray)):
+        raise ValueError(f"{name} must be a real number, got {type(value).__name__}")
+    try:
+        out = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be a finite real number") from exc
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be finite, got {out!r}")
+    if strictly_positive and out <= 0.0:
+        raise ValueError(f"{name} must be > 0, got {out!r}")
+    if non_negative and out < 0.0:
+        raise ValueError(f"{name} must be >= 0, got {out!r}")
+    return out
+
+
+def _require_non_bool_int(value: object, name: str, *, min_value: int) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"{name} must be a non-boolean integer, got {type(value).__name__}")
+    out = int(value)
+    if out < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {out}")
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class KellyConfig:
+    """Hyperparameters for ``KellyStructureOptimizer``."""
+
+    p_null: float = 0.30
+    kelly_fraction: float = 0.25
+    min_edge_bps: float = 10.0
+    n_grid_points: int = 201
+    max_units_cap: int = 200
+    sleeve_utilization_cap: float = 0.90
+    log_return_clip: float = 4.0
+    term_structure_crush_ratio: float = 1.0
+    prior: NIGPrior = NIGPrior()
+    strategy_name: str | None = None
+
+    def __post_init__(self) -> None:
+        p_null = _require_non_bool_finite(self.p_null, "p_null")
+        if not (0.0 <= p_null <= 1.0):
+            raise ValueError(f"p_null must be in [0, 1], got {p_null!r}")
+
+        kf = _require_non_bool_finite(self.kelly_fraction, "kelly_fraction", strictly_positive=True)
+        if kf > 1.0:
+            raise ValueError(f"kelly_fraction must be in (0, 1], got {kf!r}")
+
+        _require_non_bool_finite(self.min_edge_bps, "min_edge_bps", non_negative=True)
+        _require_non_bool_int(self.n_grid_points, "n_grid_points", min_value=21)
+        _require_non_bool_int(self.max_units_cap, "max_units_cap", min_value=1)
+
+        suc = _require_non_bool_finite(
+            self.sleeve_utilization_cap, "sleeve_utilization_cap", strictly_positive=True
+        )
+        if suc > 0.99:
+            raise ValueError(f"sleeve_utilization_cap must be in (0, 0.99], got {suc!r}")
+
+        _require_non_bool_finite(self.log_return_clip, "log_return_clip", strictly_positive=True)
+
+        crush = _require_non_bool_finite(
+            self.term_structure_crush_ratio, "term_structure_crush_ratio"
+        )
+        if not (0.0 <= crush <= 1.0):
+            raise ValueError(f"term_structure_crush_ratio must be in [0, 1], got {crush!r}")
+
+        if self.strategy_name is not None and (
+            not self.strategy_name or not self.strategy_name.strip()
+        ):
+            raise ValueError("strategy_name must be None or a non-empty string")
+
+    @property
+    def resolved_strategy_name(self) -> str:
+        if self.strategy_name is not None:
+            return self.strategy_name
+        return f"kelly_pnull_{self.p_null:.2f}"
+
+
+@dataclass(frozen=True, slots=True)
+class StructureEvaluation:
+    """Evaluation summary for a single candidate defined-risk options structure."""
+
+    structure_name: str
+    unit_legs: tuple[OptionLeg, ...]
+    optimal_units: int
+    ce_log_wealth_bps: float
+    expected_pnl_dollars: float
+    analytical_max_loss_dollars: float
+    rejected_reason: str | None
+
+
+def _build_canonical_unit_legs(
+    structure_name: str,
+    entry_chain: Sequence[OptionQuote],
+    calls: Mapping[float, OptionQuote],
+    puts: Mapping[float, OptionQuote],
+    k0: float | None,
+    spot: float,
+    implied_move_decimal: float,
+) -> tuple[OptionLeg, ...] | None:
+    if k0 is None:
+        return None
+
+    if structure_name == "long_atm_call":
+        return (quote_to_leg(calls[k0], 1),)
+
+    if structure_name == "long_otm_call":
+        k_c = select_directional_strike(calls, spot, implied_move_decimal, 0.5, strictly_above=k0)
+        return (quote_to_leg(calls[k_c], 1),) if k_c is not None else None
+
+    if structure_name == "bull_call_spread_atm":
+        k_c = select_directional_strike(calls, spot, implied_move_decimal, 0.5, strictly_above=k0)
+        if k_c is None:
+            return None
+        return (quote_to_leg(calls[k0], 1), quote_to_leg(calls[k_c], -1))
+
+    if structure_name == "bull_call_spread_wide":
+        k_c = select_directional_strike(calls, spot, implied_move_decimal, 1.0, strictly_above=k0)
+        if k_c is None:
+            return None
+        return (quote_to_leg(calls[k0], 1), quote_to_leg(calls[k_c], -1))
+
+    if structure_name == "bull_put_spread":
+        k_sp = select_directional_strike(puts, spot, implied_move_decimal, -0.5, strictly_below=k0)
+        if k_sp is None:
+            return None
+        k_lp = select_directional_strike(
+            puts, spot, implied_move_decimal, -1.5, strictly_below=k_sp
+        )
+        if k_lp is None:
+            return None
+        return (quote_to_leg(puts[k_sp], -1), quote_to_leg(puts[k_lp], 1))
+
+    if structure_name == "long_atm_put":
+        return (quote_to_leg(puts[k0], 1),)
+
+    if structure_name == "long_otm_put":
+        k_p = select_directional_strike(puts, spot, implied_move_decimal, -0.5, strictly_below=k0)
+        return (quote_to_leg(puts[k_p], 1),) if k_p is not None else None
+
+    if structure_name == "bear_put_spread_atm":
+        k_p = select_directional_strike(puts, spot, implied_move_decimal, -0.5, strictly_below=k0)
+        if k_p is None:
+            return None
+        return (quote_to_leg(puts[k0], 1), quote_to_leg(puts[k_p], -1))
+
+    if structure_name == "bear_put_spread_wide":
+        k_p = select_directional_strike(puts, spot, implied_move_decimal, -1.0, strictly_below=k0)
+        if k_p is None:
+            return None
+        return (quote_to_leg(puts[k0], 1), quote_to_leg(puts[k_p], -1))
+
+    if structure_name == "bear_call_spread":
+        k_sc = select_directional_strike(calls, spot, implied_move_decimal, 0.5, strictly_above=k0)
+        if k_sc is None:
+            return None
+        k_lc = select_directional_strike(
+            calls, spot, implied_move_decimal, 1.5, strictly_above=k_sc
+        )
+        if k_lc is None:
+            return None
+        return (quote_to_leg(calls[k_sc], -1), quote_to_leg(calls[k_lc], 1))
+
+    if structure_name == "long_atm_straddle":
+        return (quote_to_leg(calls[k0], 1), quote_to_leg(puts[k0], 1))
+
+    if structure_name == "long_otm_strangle":
+        return build_long_otm_strangle(entry_chain, spot, implied_move_decimal, otm_move_mult=0.5)
+
+    if structure_name == "short_iron_condor":
+        return build_short_iron_condor(
+            entry_chain, spot, implied_move_decimal, otm_move_mult=0.5, wing_width_mult=1.0
+        )
+
+    if structure_name == "short_iron_butterfly":
+        k_lp = select_directional_strike(puts, spot, implied_move_decimal, -1.0, strictly_below=k0)
+        k_lc = select_directional_strike(calls, spot, implied_move_decimal, 1.0, strictly_above=k0)
+        if k_lp is None or k_lc is None:
+            return None
+        return (
+            quote_to_leg(puts[k0], -1),
+            quote_to_leg(puts[k_lp], 1),
+            quote_to_leg(calls[k0], -1),
+            quote_to_leg(calls[k_lc], 1),
+        )
+
+    raise ValueError(f"Unknown canonical structure {structure_name!r}")
+
+
+class KellyStructureOptimizer:
+    """Fractional-Kelly optimizer across 14 defined-risk structures under a null mixture."""
+
+    def __init__(self, config: KellyConfig = KellyConfig()) -> None:
+        self.config = config
+
+    def evaluate_all_structures(
+        self,
+        ctx: EventContext,
+        *,
+        override_signal_x: float | None = None,
+    ) -> tuple[SignalForecast, tuple[StructureEvaluation, ...]]:
+        """Evaluate all 14 canonical structures under the exact two-component mixture."""
+        cfg = self.config
+        forecast, _ = build_signal_forecast(
+            ctx,
+            prior=cfg.prior,
+            p_null=cfg.p_null,
+            override_signal_x=override_signal_x,
+        )
+
+        implied_move = chain_atm_straddle_implied_move_decimal(
+            ctx.entry_chain, ctx.entry_spot_per_share
+        )
+        smile: SmileModel = fit_entry_smile(
+            ctx.entry_chain, ctx.entry_spot_per_share, ctx.entry_iv30_decimal
+        )
+
+        m = cfg.n_grid_points
+        u = (np.arange(m, dtype=np.float64) + 0.5) / float(m)
+
+        r_nig = np.clip(
+            forecast.nig_mean + forecast.nig_scale * stats.t.ppf(u, df=forecast.nig_df),
+            -cfg.log_return_clip,
+            cfg.log_return_clip,
+        )
+        spots_nig = np.asarray(ctx.entry_spot_per_share * np.exp(r_nig), dtype=np.float64)
+
+        r_null = np.clip(
+            forecast.null_mean + forecast.null_scale * stats.t.ppf(u, df=forecast.null_df),
+            -cfg.log_return_clip,
+            cfg.log_return_clip,
+        )
+        spots_null = np.asarray(ctx.entry_spot_per_share * np.exp(r_null), dtype=np.float64)
+
+        calls, puts = index_entry_chain_by_strike(ctx.entry_chain)
+        k0 = select_anchor_strike(calls, puts, ctx.entry_spot_per_share)
+
+        nig_grid_cache: dict[tuple[OptionType, float], tuple[np.ndarray, np.ndarray]] = {}
+        null_grid_cache: dict[tuple[OptionType, float], tuple[np.ndarray, np.ndarray]] = {}
+
+        def _get_exit_quotes(
+            opt_type: OptionType,
+            strike: float,
+            *,
+            is_null: bool,
+        ) -> tuple[np.ndarray, np.ndarray]:
+            cache = null_grid_cache if is_null else nig_grid_cache
+            key = (opt_type, strike)
+            cached = cache.get(key)
+            if cached is not None:
+                return cached
+            spots = spots_null if is_null else spots_nig
+            bid_g, ask_g, _ = price_exit_option_grid(
+                smile,
+                opt_type,
+                strike,
+                spots,
+                ctx.exit_dte_calendar,
+                ctx.risk_free_rate_decimal,
+                term_structure_crush_ratio=cfg.term_structure_crush_ratio,
+            )
+            cache[key] = (bid_g, ask_g)
+            return bid_g, ask_g
+
+        sleeve_bankroll = cfg.kelly_fraction * ctx.bankroll_dollars
+        w_nig = 1.0 - cfg.p_null
+        w_null = cfg.p_null
+
+        evaluations: list[StructureEvaluation] = []
+        for structure_name in CANONICAL_STRUCTURES:
+            unit_legs = _build_canonical_unit_legs(
+                structure_name,
+                ctx.entry_chain,
+                calls,
+                puts,
+                k0,
+                ctx.entry_spot_per_share,
+                implied_move,
+            )
+            if unit_legs is None:
+                evaluations.append(
+                    StructureEvaluation(
+                        structure_name=structure_name,
+                        unit_legs=(),
+                        optimal_units=0,
+                        ce_log_wealth_bps=0.0,
+                        expected_pnl_dollars=0.0,
+                        analytical_max_loss_dollars=0.0,
+                        rejected_reason="strikes_unavailable",
+                    )
+                )
+                continue
+
+            unit_audit = audit_structure_risk(
+                unit_legs,
+                max_risk_cap_dollars=ctx.max_risk_cap_dollars,
+                commission_per_contract_dollars=ctx.commission_per_contract_dollars,
+                strict=False,
+            )
+            if not unit_audit.accepted:
+                evaluations.append(
+                    StructureEvaluation(
+                        structure_name=structure_name,
+                        unit_legs=unit_legs,
+                        optimal_units=0,
+                        ce_log_wealth_bps=0.0,
+                        expected_pnl_dollars=0.0,
+                        analytical_max_loss_dollars=unit_audit.analytical_max_loss_dollars,
+                        rejected_reason=unit_audit.rejection_reason or "unit_risk_rejected",
+                    )
+                )
+                continue
+
+            nig_bids = np.vstack(
+                [
+                    _get_exit_quotes(leg.option_type, leg.strike_per_share, is_null=False)[0]
+                    for leg in unit_legs
+                ]
+            )
+            nig_asks = np.vstack(
+                [
+                    _get_exit_quotes(leg.option_type, leg.strike_per_share, is_null=False)[1]
+                    for leg in unit_legs
+                ]
+            )
+            null_bids = np.vstack(
+                [
+                    _get_exit_quotes(leg.option_type, leg.strike_per_share, is_null=True)[0]
+                    for leg in unit_legs
+                ]
+            )
+            null_asks = np.vstack(
+                [
+                    _get_exit_quotes(leg.option_type, leg.strike_per_share, is_null=True)[1]
+                    for leg in unit_legs
+                ]
+            )
+
+            pnl1_nig = evaluate_mark_to_market_pnl_grid(
+                unit_legs,
+                nig_bids,
+                nig_asks,
+                commission_per_contract_dollars=ctx.commission_per_contract_dollars,
+            )
+            pnl1_null = evaluate_mark_to_market_pnl_grid(
+                unit_legs,
+                null_bids,
+                null_asks,
+                commission_per_contract_dollars=ctx.commission_per_contract_dollars,
+            )
+
+            q_cap = scale_legs_to_risk_cap(
+                unit_legs,
+                max_risk_cap_dollars=ctx.max_risk_cap_dollars,
+                commission_per_contract_dollars=ctx.commission_per_contract_dollars,
+            )
+            worst_grid_loss = max(
+                0.0,
+                float(-min(float(np.min(pnl1_nig)), float(np.min(pnl1_null)))),
+            )
+            effective_unit_loss = max(unit_audit.analytical_max_loss_dollars, worst_grid_loss)
+
+            if (
+                effective_unit_loss <= 0.0
+                or (cfg.sleeve_utilization_cap * sleeve_bankroll / float(cfg.max_units_cap))
+                >= effective_unit_loss
+            ):
+                q_sleeve = cfg.max_units_cap
+            else:
+                sleeve_budget = cfg.sleeve_utilization_cap * sleeve_bankroll
+                q_sleeve = min(
+                    cfg.max_units_cap,
+                    int(math.floor(sleeve_budget / effective_unit_loss)),
+                )
+
+            q_max = min(q_cap, q_sleeve, cfg.max_units_cap)
+            if q_max <= 0:
+                evaluations.append(
+                    StructureEvaluation(
+                        structure_name=structure_name,
+                        unit_legs=unit_legs,
+                        optimal_units=0,
+                        ce_log_wealth_bps=0.0,
+                        expected_pnl_dollars=0.0,
+                        analytical_max_loss_dollars=0.0,
+                        rejected_reason="zero_feasible_units",
+                    )
+                )
+                continue
+
+            def _g_ce(
+                q: int,
+                *,
+                _pnl_nig: np.ndarray = pnl1_nig,
+                _pnl_null: np.ndarray = pnl1_null,
+            ) -> float:
+                if q <= 0:
+                    return 0.0
+                fq = float(q)
+                total = 0.0
+                if w_nig > 0.0:
+                    wealth_nig = 1.0 + (fq * _pnl_nig) / sleeve_bankroll
+                    if float(np.min(wealth_nig)) <= _WEALTH_DOMAIN_FLOOR:
+                        return -math.inf
+                    total += w_nig * float(np.mean(np.log(wealth_nig)))
+                if w_null > 0.0:
+                    wealth_null = 1.0 + (fq * _pnl_null) / sleeve_bankroll
+                    if float(np.min(wealth_null)) <= _WEALTH_DOMAIN_FLOOR:
+                        return -math.inf
+                    total += w_null * float(np.mean(np.log(wealth_null)))
+                return cfg.kelly_fraction * total
+
+            lo = 0
+            hi = q_max
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if _g_ce(mid + 1) > _g_ce(mid):
+                    lo = mid + 1
+                else:
+                    hi = mid
+
+            q_star = lo
+            best_g = _g_ce(q_star)
+            if q_star <= 0 or not math.isfinite(best_g) or best_g <= 0.0:
+                evaluations.append(
+                    StructureEvaluation(
+                        structure_name=structure_name,
+                        unit_legs=unit_legs,
+                        optimal_units=0,
+                        ce_log_wealth_bps=0.0,
+                        expected_pnl_dollars=0.0,
+                        analytical_max_loss_dollars=0.0,
+                        rejected_reason=None,
+                    )
+                )
+                continue
+
+            ce_bps = 10_000.0 * math.expm1(best_g)
+            exp_pnl = float(q_star) * (
+                w_nig * float(np.mean(pnl1_nig)) + w_null * float(np.mean(pnl1_null))
+            )
+            scaled_legs = tuple(replace(leg, contracts=leg.contracts * q_star) for leg in unit_legs)
+            scaled_audit = audit_structure_risk(
+                scaled_legs,
+                max_risk_cap_dollars=ctx.max_risk_cap_dollars,
+                commission_per_contract_dollars=ctx.commission_per_contract_dollars,
+                strict=False,
+            )
+            if not scaled_audit.accepted:
+                evaluations.append(
+                    StructureEvaluation(
+                        structure_name=structure_name,
+                        unit_legs=unit_legs,
+                        optimal_units=0,
+                        ce_log_wealth_bps=0.0,
+                        expected_pnl_dollars=0.0,
+                        analytical_max_loss_dollars=scaled_audit.analytical_max_loss_dollars,
+                        rejected_reason=scaled_audit.rejection_reason or "scaled_risk_rejected",
+                    )
+                )
+                continue
+
+            evaluations.append(
+                StructureEvaluation(
+                    structure_name=structure_name,
+                    unit_legs=unit_legs,
+                    optimal_units=q_star,
+                    ce_log_wealth_bps=ce_bps,
+                    expected_pnl_dollars=exp_pnl,
+                    analytical_max_loss_dollars=scaled_audit.analytical_max_loss_dollars,
+                    rejected_reason=None,
+                )
+            )
+
+        return forecast, tuple(evaluations)
+
+    def decide(
+        self,
+        ctx: EventContext,
+        *,
+        override_signal_x: float | None = None,
+    ) -> TradeDecision:
+        """Select the optimal structure and integer units or return ``NO_TRADE``."""
+        forecast, evaluations = self.evaluate_all_structures(
+            ctx, override_signal_x=override_signal_x
+        )
+        strategy_name = self.config.resolved_strategy_name
+
+        best: StructureEvaluation | None = None
+        for ev in evaluations:
+            if ev.rejected_reason is not None or ev.optimal_units <= 0:
+                continue
+            if best is None or ev.ce_log_wealth_bps > best.ce_log_wealth_bps:
+                best = ev
+
+        if best is None or best.ce_log_wealth_bps < self.config.min_edge_bps:
+            best_bps = best.ce_log_wealth_bps if best is not None else 0.0
+            return TradeDecision(
+                event_id=ctx.event_id,
+                ticker=ctx.ticker,
+                entry_date=ctx.entry_date,
+                strategy_name=strategy_name,
+                structure_name="NO_TRADE",
+                quantity_units=0,
+                legs=(),
+                entry_debit_dollars=0.0,
+                round_trip_commission_dollars=0.0,
+                analytical_max_loss_dollars=0.0,
+                net_call_contracts=0,
+                expected_pnl_dollars=0.0,
+                ce_log_wealth_bps=0.0,
+                forecast=forecast,
+                rationale=(
+                    f"skip(below_min_edge); best_ce_bps={best_bps:.2f}; "
+                    f"min_edge_bps={self.config.min_edge_bps:.2f}; "
+                    f"p_null={self.config.p_null:.2f}; x={forecast.peer_signal_x:.3f}"
+                ),
+            )
+
+        scaled_legs = tuple(
+            replace(leg, contracts=leg.contracts * best.optimal_units) for leg in best.unit_legs
+        )
+        audit = audit_structure_risk(
+            scaled_legs,
+            max_risk_cap_dollars=ctx.max_risk_cap_dollars,
+            commission_per_contract_dollars=ctx.commission_per_contract_dollars,
+            strict=True,
+        )
+        return TradeDecision(
+            event_id=ctx.event_id,
+            ticker=ctx.ticker,
+            entry_date=ctx.entry_date,
+            strategy_name=strategy_name,
+            structure_name=best.structure_name,
+            quantity_units=best.optimal_units,
+            legs=scaled_legs,
+            entry_debit_dollars=audit.entry_debit_dollars,
+            round_trip_commission_dollars=audit.round_trip_commission_dollars,
+            analytical_max_loss_dollars=audit.analytical_max_loss_dollars,
+            net_call_contracts=audit.net_call_contracts,
+            expected_pnl_dollars=best.expected_pnl_dollars,
+            ce_log_wealth_bps=best.ce_log_wealth_bps,
+            forecast=forecast,
+            rationale=(
+                f"trade({best.structure_name}); q={best.optimal_units}; "
+                f"ce_bps={best.ce_log_wealth_bps:.2f}; exp_pnl={best.expected_pnl_dollars:.2f}; "
+                f"p_null={self.config.p_null:.2f}; x={forecast.peer_signal_x:.3f}"
+            ),
+        )
