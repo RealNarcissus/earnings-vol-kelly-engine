@@ -352,9 +352,12 @@ def build_event_context(
         hist_implied_move: float | None = None
         if hist_entry_chain:
             try:
-                hist_implied_move = chain_atm_straddle_implied_move_decimal(
+                raw_move = chain_atm_straddle_implied_move_decimal(
                     hist_entry_chain,
                     hist_entry_spot,
+                )
+                hist_implied_move = (
+                    raw_move if (math.isfinite(raw_move) and raw_move > 0.0) else None
                 )
             except ValueError:
                 hist_implied_move = None

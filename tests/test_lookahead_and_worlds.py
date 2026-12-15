@@ -1116,3 +1116,47 @@ def test_numerical_domain_and_overflow_guards_cold_gate_2() -> None:
     k_dn = select_directional_strike(puts, spot, 1000.0, -0.5, strictly_below=100.0)
     assert k_up == 115.0
     assert k_dn == 85.0
+
+
+def test_historical_zero_atm_straddle_does_not_crash_subsequent_contexts() -> None:
+    """Zero-priced historical ATM straddles map to None rather than crashing subsequent quarters."""
+    m = generate_market(GeneratorConfig(world="world_a_full", n_quarters=3, seed=7))
+    bars = to_daily_bars(m.daily_bars)
+    earnings = to_earnings_reports(m.earnings)
+    chains = to_option_quotes(m.option_chains)
+    targets = [r for r in earnings if r.role == "target"]
+
+    q1_ctx = build_event_context(
+        bars,
+        earnings,
+        chains,
+        target_event_id=targets[0].event_id,
+        cv_mode="pit",
+    )
+    q1_atm = min(
+        {q.strike_per_share for q in q1_ctx.entry_chain},
+        key=lambda k: (abs(k - q1_ctx.entry_spot_per_share), k),
+    )
+    chains_zero_q1 = tuple(
+        replace(q, bid_per_share=0.0, ask_per_share=0.0)
+        if (
+            q.ticker == targets[0].ticker
+            and q.snapshot == "entry"
+            and q.quote_date == q1_ctx.entry_date
+            and q.strike_per_share == q1_atm
+        )
+        else q
+        for q in chains
+    )
+
+    for mode in ("pit", "loo", "full_in_sample"):
+        ctx_q2 = build_event_context(
+            bars,
+            earnings,
+            chains_zero_q1,
+            target_event_id=targets[1].event_id,
+            cv_mode=mode,
+        )
+        obs_by_id = {obs.event_id: obs for obs in ctx_q2.training_observations}
+        assert targets[0].event_id in obs_by_id
+        assert obs_by_id[targets[0].event_id].entry_implied_move_decimal is None
