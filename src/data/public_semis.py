@@ -392,8 +392,9 @@ def refresh_public_semis_fixture(out_path: Path = DEFAULT_FIXTURE_PATH) -> dict[
             "wave_window": [WAVE_WINDOW_START, WAVE_WINDOW_END],
             "dropped_missing_eps_rows_by_ticker": dropped_by_ticker,
             "eps_split_basis_note": (
-                "Yahoo Finance visualization v1 epsestimate/epsactual are split-adjusted "
-                "on a consistent basis per release; surprises are scale-invariant ratios."
+                "Yahoo Finance visualization v1 epsestimate/epsactual are as-reported on "
+                "a consistent share basis within each release (not retroactively "
+                "split-adjusted across subsequent splits); surprises are scale-invariant ratios."
             ),
             "guidance_available": False,
             "revenue_consensus_available": False,
@@ -963,7 +964,7 @@ def _summarize_overlay_trades(
     cum = np.cumsum(pnls) if pnls.size > 0 else np.asarray([], dtype=np.float64)
     running_peak = np.maximum.accumulate(np.concatenate(([0.0], cum)))[1:] if cum.size > 0 else cum
     max_dd = float(np.max(running_peak - cum)) if cum.size > 0 else 0.0
-    ex_best = float(total_pnl - np.max(pnls)) if pnls.size > 0 else 0.0
+    ex_best = float(total_pnl - max(0.0, float(np.max(pnls)))) if pnls.size > 0 else 0.0
 
     trades = [(d, p) for d, p in decisions_and_pnls if d.structure_name != "NO_TRADE"]
     vol_names = {

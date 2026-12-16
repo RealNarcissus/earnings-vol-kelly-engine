@@ -214,7 +214,7 @@ def _aggregate_ledger(ledger: Sequence[dict[str, Any]]) -> dict[str, Any]:
     n_events = len(ledger)
     total_pnl = float(np.sum(pnls)) if n_events > 0 else 0.0
     mean_pnl = total_pnl / float(n_events) if n_events > 0 else 0.0
-    ex_best = float(total_pnl - np.max(pnls)) if n_events > 0 else 0.0
+    ex_best = float(total_pnl - max(0.0, float(np.max(pnls)))) if n_events > 0 else 0.0
 
     if n_events > 0:
         cum = np.cumsum(pnls)

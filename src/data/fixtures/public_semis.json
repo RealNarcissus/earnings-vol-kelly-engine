@@ -32,7 +32,7 @@
       "NVDA": 1,
       "AMD": 1
     },
-    "eps_split_basis_note": "Yahoo Finance visualization v1 epsestimate/epsactual are split-adjusted on a consistent basis per release; surprises are scale-invariant ratios.",
+    "eps_split_basis_note": "Yahoo Finance visualization v1 epsestimate/epsactual are as-reported on a consistent share basis within each release (not retroactively split-adjusted across subsequent splits); surprises are scale-invariant ratios.",
     "guidance_available": false,
     "revenue_consensus_available": false
   },
