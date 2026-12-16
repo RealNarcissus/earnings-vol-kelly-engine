@@ -773,23 +773,72 @@ def test_vol_stretch_exact_dt1_rms_skips_and_dte_invariance() -> None:
     assert est_flat.stretch_rv20 is None
     assert est_flat.skip_reason == "daily_rv <= 0"
 
-    # DTE invariance: holding implied_move constant across 1, 2, 3 DTE -> identical stretch_rv20
-    target_sigma_t = 0.06
+    # DTE invariance: holding event variance and diffusive variance consistent across
+    # 1, 2, 3 DTE -> identical dimensionless event/diffusive stretch_rv20
+    event_sigma = 0.06
+    diffusive_iv = 0.36
+    t_30 = 30.0 / 365.0
+    iv30_consistent = math.sqrt((event_sigma**2 + diffusive_iv**2 * t_30) / t_30)
+    expected_stretch = event_sigma / (diffusive_iv / math.sqrt(252.0))
     stretches = []
     for dte in (1, 2, 3):
-        iv_for_dte = target_sigma_t / math.sqrt(dte / 365.0)
+        t_w = dte / 365.0
+        iv_for_dte = math.sqrt((event_sigma**2 + diffusive_iv**2 * t_w) / t_w)
         ctx = _make_simple_ctx(
             closes=closes,
             spot=100.0,
             dte=dte,
             exit_dte=max(0, dte - 1),
             straddle_iv=iv_for_dte,
+            iv30=iv30_consistent,
         )
         est = compute_vol_stretch(ctx, window=20)
         assert est.valid is True and est.stretch_rv20 is not None
+        assert math.isclose(est.stretch_rv20, expected_stretch, rel_tol=1e-12, abs_tol=1e-12)
         stretches.append(est.stretch_rv20)
-    assert math.isclose(stretches[0], stretches[1], rel_tol=1e-3)
-    assert math.isclose(stretches[1], stretches[2], rel_tol=1e-3)
+    assert math.isclose(stretches[0], stretches[1], rel_tol=1e-9)
+    assert math.isclose(stretches[1], stretches[2], rel_tol=1e-9)
+
+
+def test_vol_stretch_single_sided_sparse_chain_skips_cleanly_and_inverted_term_structure() -> None:
+    from src.models.vol_stretch import compute_vol_stretch
+    from src.strategy.continuous_vol_ramp import ContinuousVolRamp
+
+    rng = np.random.default_rng(7)
+    log_rets = rng.normal(0.0, 0.02, size=20)
+    closes = [100.0]
+    for r in log_rets:
+        closes.append(closes[-1] * math.exp(float(r)))
+    scale = 100.0 / closes[-1]
+    closes = [c * scale for c in closes]
+
+    full_ctx = _make_simple_ctx(closes=closes, spot=100.0, dte=3)
+    calls_only = tuple(q for q in full_ctx.entry_chain if q.option_type == "call")
+    sparse_ctx = replace(full_ctx, entry_chain=calls_only)
+    assert all(q.option_type == "call" for q in sparse_ctx.entry_chain)
+
+    est_sparse = compute_vol_stretch(sparse_ctx, window=20)
+    assert est_sparse.valid is False
+    assert est_sparse.stretch_rv20 is None
+    assert est_sparse.skip_reason == "no_paired_atm_straddle"
+    dec_sparse = ContinuousVolRamp().decide(sparse_ctx)
+    assert dec_sparse.structure_name == "NO_TRADE"
+    assert "no_paired_atm_straddle" in dec_sparse.rationale
+
+    # Non-entry snapshot metadata errors are NOT swallowed as sparse-chain skips.
+    non_entry = replace(calls_only[0], snapshot="exit")
+    with pytest.raises(ValueError, match="snapshot == 'entry'"):
+        chain_atm_straddle_implied_move_decimal((non_entry,), 100.0)
+
+    # Inverted term structure cannot split event/diffusive variance -> clean skip.
+    inverted_ctx = _make_simple_ctx(closes=closes, spot=100.0, dte=3, straddle_iv=1.80, iv30=0.40)
+    est_inverted = compute_vol_stretch(inverted_ctx, window=20)
+    assert est_inverted.valid is False
+    assert est_inverted.stretch_rv20 is None
+    assert est_inverted.skip_reason == "term_structure_inverted"
+    dec_inverted = ContinuousVolRamp().decide(inverted_ctx)
+    assert dec_inverted.structure_name == "NO_TRADE"
+    assert "term_structure_inverted" in dec_inverted.rationale
 
 
 def test_nig_peer_exact_conjugate_updates_null_scale_and_monotonicity() -> None:
@@ -1115,7 +1164,7 @@ def test_missing_paired_atm_quotes_degrade_cleanly_and_metadata_errors_raise() -
 
     est = compute_vol_stretch(calls_only)
     assert est.valid is False
-    assert est.skip_reason == "missing paired ATM call/put quotes"
+    assert est.skip_reason == "no_paired_atm_straddle"
     assert est.implied_move_decimal == 0.0
     assert est.stretch_rv20 is None
     assert math.isfinite(est.weekly_atm_iv_decimal)

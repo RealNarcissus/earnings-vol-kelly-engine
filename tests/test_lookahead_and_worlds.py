@@ -589,13 +589,12 @@ def test_extreme_domain_and_zero_max_loss_arbitrage_guards() -> None:
 
 
 def test_continuous_vol_ramp_continuity_and_audited_structures() -> None:
-    cfg = ContinuousVolRampConfig(
-        pivot=2.5,
-        deadzone=0.4,
-        ramp_span=1.6,
-        otm_move_mult=0.5,
-        wing_width_mult=1.0,
-    )
+    cfg = ContinuousVolRampConfig()
+    assert cfg.pivot == 3.0
+    assert cfg.deadzone == 0.5
+    assert cfg.ramp_span == 1.8
+    assert cfg.otm_move_mult == 0.5
+    assert cfg.wing_width_mult == 1.0
     cap = 5_000.0
 
     # Dense sweep across [0.2, 5.5] verifying exact continuity (zero step jumps)
@@ -608,16 +607,21 @@ def test_continuous_vol_ramp_continuity_and_audited_structures() -> None:
         regimes.append(regime)
         budgets.append(budget)
 
-    # Max step delta for step=0.001 is (0.001 / ramp_span) * cap = 3.125 dollars
+    # Max step delta for step=0.001 is (0.001 / ramp_span) * cap
     max_expected_step = (0.001 / cfg.ramp_span) * cap + 1e-6
     for b0, b1 in zip(budgets, budgets[1:], strict=False):
         assert abs(b1 - b0) <= max_expected_step
 
     # Exact boundary checks at pivot ± deadzone and ± (deadzone + ramp_span)
-    assert compute_ramp_target_budget(2.1, cap, cfg) == ("skip", 0.0)
-    assert compute_ramp_target_budget(2.9, cap, cfg) == ("skip", 0.0)
-    assert compute_ramp_target_budget(0.5, cap, cfg) == ("long_vol", cap)
-    assert compute_ramp_target_budget(4.5, cap, cfg) == ("short_vol", cap)
+    lower = cfg.pivot - cfg.deadzone  # 2.5
+    upper = cfg.pivot + cfg.deadzone  # 3.5
+    assert compute_ramp_target_budget(lower, cap, cfg) == ("skip", 0.0)
+    assert compute_ramp_target_budget(cfg.pivot, cap, cfg) == ("skip", 0.0)
+    assert compute_ramp_target_budget(upper, cap, cfg) == ("skip", 0.0)
+    assert compute_ramp_target_budget(lower - cfg.ramp_span - 0.1, cap, cfg) == ("long_vol", cap)
+    assert compute_ramp_target_budget(upper + cfg.ramp_span + 0.1, cap, cfg) == ("short_vol", cap)
+    assert regimes[0] == "long_vol"
+    assert regimes[-1] == "short_vol"
 
     # End-to-end audited trade checks across long_vol, skip, short_vol regimes
     entry_date = date(2025, 6, 10)
@@ -626,8 +630,16 @@ def test_continuous_vol_ramp_continuity_and_audited_structures() -> None:
     spot = 100.0
     ramp = ContinuousVolRamp(cfg)
 
-    def _ctx_with_daily_rv(daily_step: float) -> EventContext:
-        # Alternating ±daily_step log returns => exact daily_rv == daily_step
+    def _ctx_with_event_diffusive_ratio(ratio: float) -> EventContext:
+        # Construct a consistent term structure with exact event/diffusive ratio:
+        # sigma_event = ratio * (sigma_diff / sqrt(252)).
+        diffusive_iv = 0.36
+        t_w = 3.0 / 365.0
+        t_30 = 30.0 / 365.0
+        event_sigma = ratio * diffusive_iv / math.sqrt(252.0)
+        iv30 = math.sqrt((event_sigma**2 + diffusive_iv**2 * t_30) / t_30)
+        iv_w = math.sqrt((event_sigma**2 + diffusive_iv**2 * t_w) / t_w)
+        daily_step = 0.02
         closes = [100.0 * math.exp(daily_step * (0.5 if i % 2 == 0 else -0.5)) for i in range(25)]
         closes[-1] = spot
         bars = tuple(
@@ -639,11 +651,11 @@ def test_continuous_vol_ramp_continuity_and_audited_structures() -> None:
                 low_per_share=c * 0.99,
                 close_per_share=c,
                 volume_shares=1_000_000,
-                iv30_decimal=0.40,
+                iv30_decimal=iv30,
             )
             for idx, c in enumerate(closes)
         )
-        strikes = [75.0, 80.0, 85.0, 90.0, 95.0, 100.0, 105.0, 110.0, 115.0, 120.0, 125.0]
+        strikes = [float(k) for k in np.arange(50.0, 151.0, 5.0)]
         chain = tuple(
             OptionQuote(
                 ticker="VOL",
@@ -653,14 +665,12 @@ def test_continuous_vol_ramp_continuity_and_audited_structures() -> None:
                 option_type=opt,
                 strike_per_share=k,
                 bid_per_share=max(
-                    0.0,
-                    float(bs_price(spot, k, 3.0 / 365.0, 0.045, 0.70, opt)) * 0.97,
+                    0.0, float(bs_price(spot, k, t_w, 0.045, iv_w, opt)) * 0.97
                 ),
                 ask_per_share=max(
-                    0.02,
-                    float(bs_price(spot, k, 3.0 / 365.0, 0.045, 0.70, opt)) * 1.03,
+                    0.02, float(bs_price(spot, k, t_w, 0.045, iv_w, opt)) * 1.03
                 ),
-                iv_decimal=0.70,
+                iv_decimal=iv_w,
                 underlying_spot_per_share=spot,
                 dte_calendar=3,
             )
@@ -677,26 +687,26 @@ def test_continuous_vol_ramp_continuity_and_audited_structures() -> None:
             exit_date=exit_date,
             expiration_date=exp_date,
             entry_spot_per_share=spot,
-            entry_iv30_decimal=0.40,
+            entry_iv30_decimal=iv30,
             price_history=bars,
             entry_chain=chain,
             peer_reports=(),
             training_observations=(),
         )
 
-    # High daily RV -> low stretch -> long_otm_strangle
-    dec_long = ramp.decide(_ctx_with_daily_rv(0.05))
+    # Low event/diffusive ratio -> cheap vol -> long_otm_strangle
+    dec_long = ramp.decide(_ctx_with_event_diffusive_ratio(0.5))
     assert dec_long.structure_name == "long_otm_strangle"
     assert dec_long.forecast is None
     assert audit_structure_risk(dec_long.legs, strict=True).accepted
 
-    # Medium daily RV -> deadzone -> NO_TRADE
-    dec_skip = ramp.decide(_ctx_with_daily_rv(0.02))
+    # Neutral event/diffusive ratio -> deadzone -> NO_TRADE
+    dec_skip = ramp.decide(_ctx_with_event_diffusive_ratio(3.0))
     assert dec_skip.structure_name == "NO_TRADE"
     assert dec_skip.forecast is None
 
-    # Low daily RV -> high stretch -> short_iron_condor
-    dec_short = ramp.decide(_ctx_with_daily_rv(0.008))
+    # High event/diffusive ratio -> rich vol -> short_iron_condor
+    dec_short = ramp.decide(_ctx_with_event_diffusive_ratio(4.5))
     assert dec_short.structure_name == "short_iron_condor"
     assert dec_short.forecast is None
     assert audit_structure_risk(dec_short.legs, strict=True).accepted

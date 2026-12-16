@@ -2,8 +2,8 @@
 
 STRICT ISOLATION: Zero imports from ``src.models.nig_peer``, ``src.models.ensemble``,
 ``src.sim``, or ``research``. Operates strictly on point-in-time ``entry_chain`` and
-trailing realized volatility (``vol_stretch``), never consulting peer reports or
-training histories.
+entry ``iv30`` term-structure variance decomposition (``vol_stretch``), never
+consulting peer reports or training histories.
 """
 
 from __future__ import annotations
@@ -209,11 +209,17 @@ def build_short_iron_condor(
 
 @dataclass(frozen=True, slots=True)
 class ContinuousVolRampConfig:
-    """Hyperparameters for the model-free ``ContinuousVolRamp`` strategy."""
+    """Hyperparameters for the model-free ``ContinuousVolRamp`` strategy.
 
-    pivot: float = 2.5
-    deadzone: float = 0.4
-    ramp_span: float = 1.6
+    ``pivot=3.0`` is the dimensionless structural fair anchor: a priced event jump
+    standard deviation equal to three daily diffusive sigmas corresponds to ~nine
+    trading days of diffusive variance. ``deadzone=0.5`` and ``ramp_span=1.8``
+    continuously size conviction around that anchor.
+    """
+
+    pivot: float = 3.0
+    deadzone: float = 0.5
+    ramp_span: float = 1.8
     otm_move_mult: float = 0.5
     wing_width_mult: float = 1.0
     rv_window: int = 20
@@ -239,7 +245,7 @@ def compute_ramp_target_budget(
     max_risk_cap_dollars: float,
     config: ContinuousVolRampConfig,
 ) -> tuple[VolRegime, float]:
-    """Map ``stretch_rv20`` continuously to ``(regime, target_risk_budget_dollars)``."""
+    """Map dimensionless event/diffusive stretch continuously to ``(regime, budget)``."""
     stretch = _require_non_bool_finite(stretch_rv20, "stretch_rv20")
     cap = _require_non_bool_finite(
         max_risk_cap_dollars, "max_risk_cap_dollars", strictly_positive=True
@@ -284,7 +290,7 @@ class ContinuousVolRamp:
         self.config = config
 
     def decide(self, ctx: EventContext) -> TradeDecision:
-        """Select and size a defined-risk neutral volatility structure from ``stretch_rv20``."""
+        """Select and size a defined-risk neutral volatility structure from the stretch."""
         vol_est = compute_vol_stretch(ctx, window=self.config.rv_window)
         if (
             not vol_est.valid
