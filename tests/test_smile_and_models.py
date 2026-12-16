@@ -407,6 +407,53 @@ def test_fit_entry_smile_one_sided_otm_degree_degradation(
     assert np.all(exit_grid <= 2.5)
 
 
+def test_fit_entry_smile_conditions_extreme_skew_and_curvature() -> None:
+    spot = 100.0
+
+    def _chain(strikes: list[float], ivs: list[float]) -> list[OptionQuote]:
+        quotes: list[OptionQuote] = []
+        for strike, iv in zip(strikes, ivs, strict=True):
+            for opt in ("call", "put"):
+                quotes.append(
+                    _make_quote(
+                        strike=strike,
+                        option_type=opt,
+                        bid=1.0,
+                        ask=1.2,
+                        iv=iv,
+                        spot=spot,
+                        dte=4,
+                    )
+                )
+        return quotes
+
+    # Extreme curvature b=7.0 (> 6.0): quadratic rejected, linear (zero slope) accepted.
+    strikes = [90.0, 100.0, 110.0]
+    ks = [math.log(k / spot) for k in strikes]
+    ivs_curv = [0.5 * (1.0 + 7.0 * k * k) for k in ks]
+    m_curv = fit_entry_smile(_chain(strikes, ivs_curv), spot, 0.45)
+    assert m_curv.fit_degree == 1
+    assert m_curv.curv_rel_b == 0.0
+    assert abs(m_curv.skew_rel_a) < 0.2
+
+    # Linear skew a=3.0 (> 2.5) on 2 strikes degrades to flat nearest strike.
+    two_strikes = [90.0, 110.0]
+    ks2 = [math.log(k / spot) for k in two_strikes]
+    ivs2 = [0.5 * (1.0 + 3.0 * k) for k in ks2]
+    m_flat = fit_entry_smile(_chain(two_strikes, ivs2), spot, 0.45)
+    assert m_flat.fit_degree == 0
+    assert m_flat.skew_rel_a == 0.0
+    assert m_flat.curv_rel_b == 0.0
+    assert IV_CLIP_MIN <= m_flat.iv0_entry_decimal <= IV_CLIP_MAX
+
+    # Asymmetric 3-strike quadratic with |a|>2.5 rejected, linear slope within guard accepted.
+    asym_strikes = [90.0, 100.0, 105.0]
+    asym_ivs = [0.45, 0.25, 0.50]
+    m_asym = fit_entry_smile(_chain(asym_strikes, asym_ivs), spot, 0.45)
+    assert m_asym.fit_degree == 1
+    assert abs(m_asym.skew_rel_a) <= 2.5 + 1e-12
+
+
 def test_fit_entry_smile_rejects_mismatched_ticker_quote_date_and_expiration() -> None:
     q1 = _make_quote(strike=100.0, option_type="call", bid=2.0, ask=2.2, iv=0.45, spot=100.0, dte=4)
     q2_ticker = replace(q1, strike_per_share=105.0, ticker="OTHER")
@@ -937,7 +984,13 @@ def test_two_component_mixture_quadrature_matches_manual_and_differs_from_collap
         training_observations=tuple(obs),
     )
 
-    cfg = KellyConfig(p_null=0.40, kelly_fraction=0.25, n_grid_points=201, min_edge_bps=0.0)
+    cfg = KellyConfig(
+        p_null=0.40,
+        kelly_fraction=0.25,
+        risk_aversion_gamma=1.0,
+        n_grid_points=201,
+        min_edge_bps=0.0,
+    )
     opt = KellyStructureOptimizer(cfg)
     forecast, evals = opt.evaluate_all_structures(ctx, override_signal_x=2.5)
     call_eval = next(e for e in evals if e.structure_name == "long_atm_call")
@@ -946,15 +999,44 @@ def test_two_component_mixture_quadrature_matches_manual_and_differs_from_collap
     # Manual exact two-component mixture quadrature
     smile = fit_entry_smile(ctx.entry_chain, ctx.entry_spot_per_share, ctx.entry_iv30_decimal)
     u = (np.arange(cfg.n_grid_points, dtype=np.float64) + 0.5) / float(cfg.n_grid_points)
-    r_nig = np.clip(
-        forecast.nig_mean + forecast.nig_scale * stats.t.ppf(u, df=forecast.nig_df),
+    dt_hold = (ctx.entry_dte_calendar - ctx.exit_dte_calendar) / 365.0
+    t_scale = (
+        math.sqrt((forecast.nig_df - 2.0) / forecast.nig_df)
+        if forecast.nig_df > 2.0
+        else 1.0
+    )
+    r_eps = np.clip(
+        forecast.nig_scale * t_scale * stats.t.ppf(u, df=forecast.nig_df),
         -cfg.log_return_clip,
         cfg.log_return_clip,
     )
-    r_null = np.clip(
-        forecast.null_mean + forecast.null_scale * stats.t.ppf(u, df=forecast.null_df),
+    shift_eps = (
+        ctx.risk_free_rate_decimal * dt_hold - math.log(float(np.mean(np.exp(r_eps))))
+    )
+    r_nig = np.clip(
+        forecast.nig_mean + r_eps + shift_eps,
         -cfg.log_return_clip,
         cfg.log_return_clip,
+    )
+    t_exit = ctx.exit_dte_calendar / 365.0
+    var_w = (smile.iv0_entry_decimal * smile.iv0_entry_decimal) * (
+        ctx.entry_dte_calendar / 365.0
+    )
+    var_hold = max(
+        1e-8,
+        var_w
+        - (smile.implied_diffusive_iv_decimal * smile.implied_diffusive_iv_decimal)
+        * t_exit,
+    )
+    r_null_raw = np.clip(
+        math.sqrt(var_hold) * stats.norm.ppf(u),
+        -cfg.log_return_clip,
+        cfg.log_return_clip,
+    )
+    r_null = (
+        r_null_raw
+        - math.log(float(np.mean(np.exp(r_null_raw))))
+        + ctx.risk_free_rate_decimal * dt_hold
     )
     leg = call_eval.unit_legs[0]
     b_nig, a_nig, _ = price_exit_option_grid(
@@ -1018,6 +1100,233 @@ def test_two_component_mixture_quadrature_matches_manual_and_differs_from_collap
     g_col = cfg.kelly_fraction * float(np.mean(np.log(1.0 + q * pnl_col / sleeve)))
     ce_col_bps = 10_000.0 * math.expm1(g_col)
     assert abs(ce_manual_bps - ce_col_bps) > 1.0
+
+
+def test_missing_paired_atm_quotes_degrade_cleanly_and_metadata_errors_raise() -> None:
+    from src.models.vol_stretch import compute_vol_stretch
+    from src.strategy import ContinuousVolRamp, KellyConfig, KellyStructureOptimizer
+
+    closes = [100.0 * math.exp(0.012 * ((-1) ** i)) for i in range(25)]
+    closes[-1] = 100.0
+    ctx = _make_simple_ctx(closes=closes, dte=3, exit_dte=2, straddle_iv=0.70)
+    calls_only = replace(
+        ctx, entry_chain=tuple(q for q in ctx.entry_chain if q.option_type == "call")
+    )
+
+    est = compute_vol_stretch(calls_only)
+    assert est.valid is False
+    assert est.skip_reason == "missing paired ATM call/put quotes"
+    assert est.implied_move_decimal == 0.0
+    assert est.stretch_rv20 is None
+    assert math.isfinite(est.weekly_atm_iv_decimal)
+
+    ramp_dec = ContinuousVolRamp().decide(calls_only)
+    assert ramp_dec.structure_name == "NO_TRADE"
+
+    optimizer = KellyStructureOptimizer(
+        KellyConfig(p_null=0.30, n_grid_points=51, risk_aversion_gamma=1.0)
+    )
+    kelly_dec = optimizer.decide(calls_only)
+    assert kelly_dec.structure_name == "NO_TRADE"
+    assert math.isfinite(kelly_dec.ce_log_wealth_bps)
+
+    # Invalid-chain metadata errors (duplicate quote) must propagate, not be swallowed.
+    dup_chain = ctx.entry_chain + (ctx.entry_chain[0],)
+    ctx_dup = replace(ctx, entry_chain=dup_chain)
+    with pytest.raises(ValueError, match="Duplicate"):
+        compute_vol_stretch(ctx_dup)
+    with pytest.raises(ValueError, match="Duplicate"):
+        optimizer.decide(ctx_dup)
+
+
+def test_nig_variance_matching_zero_drift_and_market_null_martingale() -> None:
+    from scipy import stats
+
+    from src.models.ensemble import build_signal_forecast
+    from src.schemas import EarningsReport, HistoricalEventRecord
+    from src.strategy.kelly_optimizer import (
+        _build_market_null_log_return_grid,
+        _build_nig_log_return_grid,
+    )
+
+    closes = [100.0 * math.exp(0.012 * math.sin(i)) for i in range(25)]
+    closes[-1] = 100.0
+    obs: list[HistoricalEventRecord] = []
+    for i in range(12):
+        ed = date(2022, 1, 10) + timedelta(days=90 * i)
+        xd = ed + timedelta(days=1)
+        sign = 1.0 if i % 2 == 0 else -1.0
+        c_i = 0.06 * sign
+        r_i = 0.065 * sign
+        rep = EarningsReport(
+            event_id=f"P_{i}",
+            ticker="PEER",
+            role="peer_primary",
+            fiscal_quarter=f"Q{i}",
+            report_date=ed - timedelta(days=2),
+            session="BMO",
+            eps_estimate_per_share=1.0,
+            eps_actual_per_share=1.0 + c_i,
+            revenue_estimate_millions=100.0,
+            revenue_actual_millions=100.0 * (1.0 + c_i),
+        )
+        obs.append(
+            HistoricalEventRecord(
+                event_id=f"H_{i}",
+                ticker="TEST",
+                fiscal_quarter=f"Q{i}",
+                entry_date=ed,
+                exit_date=xd,
+                entry_spot_per_share=100.0,
+                exit_spot_per_share=100.0 * math.exp(r_i),
+                peer_reports=(rep,),
+            )
+        )
+
+    ctx = _make_simple_ctx(
+        closes=closes,
+        spot=100.0,
+        dte=3,
+        exit_dte=2,
+        straddle_iv=0.60,
+        iv30=0.40,
+        training_observations=tuple(obs),
+    )
+    forecast_zero, _ = build_signal_forecast(ctx, p_null=0.30, override_signal_x=0.0)
+    assert forecast_zero.nig_mean == 0.0
+    assert forecast_zero.nig_df > 2.0
+
+    u = (np.arange(8193, dtype=np.float64) + 0.5) / 8193.0
+    dt_hold = (ctx.entry_dte_calendar - ctx.exit_dte_calendar) / 365.0
+    clip = 4.0
+    t_scale = math.sqrt((forecast_zero.nig_df - 2.0) / forecast_zero.nig_df)
+    r_eps = np.clip(
+        forecast_zero.nig_scale * t_scale * stats.t.ppf(u, df=forecast_zero.nig_df),
+        -clip,
+        clip,
+    )
+    assert math.isclose(
+        float(np.std(r_eps)),
+        forecast_zero.nig_scale,
+        rel_tol=0.02,
+    )
+
+    r_nig = _build_nig_log_return_grid(
+        forecast_zero,
+        u,
+        risk_free_rate_decimal=ctx.risk_free_rate_decimal,
+        dt_hold=dt_hold,
+        log_return_clip=clip,
+    )
+    target_forward = math.exp(ctx.risk_free_rate_decimal * dt_hold)
+    assert math.isclose(
+        float(np.mean(np.exp(r_nig))), target_forward, rel_tol=1e-12, abs_tol=1e-12
+    )
+
+    smile = fit_entry_smile(ctx.entry_chain, ctx.entry_spot_per_share, ctx.entry_iv30_decimal)
+    r_null = _build_market_null_log_return_grid(
+        smile,
+        u,
+        entry_dte_calendar=ctx.entry_dte_calendar,
+        exit_dte_calendar=ctx.exit_dte_calendar,
+        risk_free_rate_decimal=ctx.risk_free_rate_decimal,
+        log_return_clip=clip,
+    )
+    assert math.isclose(
+        float(np.mean(np.exp(r_null))), target_forward, rel_tol=1e-12, abs_tol=1e-12
+    )
+    assert np.all(np.isfinite(r_null))
+
+
+def test_crra_gamma_validation_limit_and_lottery_penalty() -> None:
+    from src.models.ensemble import build_signal_forecast
+    from src.schemas import EarningsReport, HistoricalEventRecord
+    from src.strategy.kelly_optimizer import (
+        KellyConfig,
+        KellyStructureOptimizer,
+        _component_ce_log_wealth,
+    )
+
+    assert KellyConfig().risk_aversion_gamma == 2.0
+    for bad_gamma in (True, 0.99, -1.0, float("nan"), float("inf"), "2.0"):
+        with pytest.raises(ValueError):
+            KellyConfig(risk_aversion_gamma=bad_gamma)  # type: ignore[arg-type]
+
+    wealth = np.array([0.6, 1.0, 1.25, 1.8], dtype=np.float64)
+    ce1 = _component_ce_log_wealth(wealth, risk_aversion_gamma=1.0)
+    ce_near = _component_ce_log_wealth(wealth, risk_aversion_gamma=1.0 + 1e-8)
+    ce2 = _component_ce_log_wealth(wealth, risk_aversion_gamma=2.0)
+    ce3 = _component_ce_log_wealth(wealth, risk_aversion_gamma=3.0)
+    assert math.isclose(ce1, ce_near, rel_tol=1e-6, abs_tol=1e-8)
+    assert ce3 <= ce2 <= ce1
+
+    obs: list[HistoricalEventRecord] = []
+    for i in range(10):
+        ed = date(2022, 1, 10) + timedelta(days=90 * i)
+        xd = ed + timedelta(days=1)
+        sign = 1.0 if i % 2 == 0 else -1.0
+        c_i = 0.08 * sign
+        r_i = 0.09 * sign
+        rep = EarningsReport(
+            event_id=f"P_{i}",
+            ticker="PEER",
+            role="peer_primary",
+            fiscal_quarter=f"Q{i}",
+            report_date=ed - timedelta(days=2),
+            session="BMO",
+            eps_estimate_per_share=1.0,
+            eps_actual_per_share=1.0 + c_i,
+            revenue_estimate_millions=100.0,
+            revenue_actual_millions=100.0 * (1.0 + c_i),
+        )
+        obs.append(
+            HistoricalEventRecord(
+                event_id=f"H_{i}",
+                ticker="TEST",
+                fiscal_quarter=f"Q{i}",
+                entry_date=ed,
+                exit_date=xd,
+                entry_spot_per_share=100.0,
+                exit_spot_per_share=100.0 * math.exp(r_i),
+                peer_reports=(rep,),
+            )
+        )
+
+    closes = [100.0 * math.exp(0.01 * ((-1) ** i)) for i in range(25)]
+    closes[-1] = 100.0
+    ctx = _make_simple_ctx(
+        closes=closes,
+        spot=100.0,
+        dte=4,
+        exit_dte=3,
+        straddle_iv=0.60,
+        iv30=0.40,
+        training_observations=tuple(obs),
+    )
+    forecast, _ = build_signal_forecast(ctx, p_null=0.40, override_signal_x=2.5)
+    assert forecast.nig_mean > 0.0
+
+    units: dict[float, int] = {}
+    ce: dict[float, float] = {}
+    for gamma in (1.0, 2.0, 3.0):
+        cfg = KellyConfig(
+            p_null=0.40,
+            kelly_fraction=0.25,
+            risk_aversion_gamma=gamma,
+            n_grid_points=201,
+            min_edge_bps=0.0,
+        )
+        _, evals = KellyStructureOptimizer(cfg).evaluate_all_structures(
+            ctx, override_signal_x=2.5
+        )
+        call_ev = next(e for e in evals if e.structure_name == "long_atm_call")
+        assert call_ev.optimal_units > 0
+        units[gamma] = call_ev.optimal_units
+        ce[gamma] = call_ev.ce_log_wealth_bps
+    assert ce[2.0] <= ce[1.0] + 1e-9
+    assert ce[3.0] <= ce[2.0] + 1e-9
+    assert units[2.0] <= units[1.0]
+    assert units[3.0] <= units[2.0]
 
 
 def test_lazy_exports_continuous_vol_ramp_subprocess_sys_modules_isolation() -> None:

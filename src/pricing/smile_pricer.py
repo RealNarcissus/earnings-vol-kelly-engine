@@ -28,6 +28,8 @@ IV_CLIP_MAX: float = 5.0
 NEAR_ATM_LOG_MONEYNESS_BAND: float = 0.12
 MAX_REL_HALF_SPREAD: float = 0.50
 DIFFUSIVE_IV_FLOOR_RATIO: float = 0.15
+MAX_ABS_SKEW_REL_A: float = 2.5
+MAX_ABS_CURV_REL_B: float = 6.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,22 +149,30 @@ def fit_entry_smile(
                 all(math.isfinite(c) for c in (c0, c1, c2))
                 and IV_CLIP_MIN <= c0 <= IV_CLIP_MAX
             ):
-                iv0_entry = c0
-                skew_rel_a = c1 / c0
-                curv_rel_b = c2 / c0
-                fit_degree = 2
-                fitted = True
+                cand_skew = c1 / c0
+                cand_curv = c2 / c0
+                if (
+                    abs(cand_skew) <= MAX_ABS_SKEW_REL_A
+                    and abs(cand_curv) <= MAX_ABS_CURV_REL_B
+                ):
+                    iv0_entry = c0
+                    skew_rel_a = cand_skew
+                    curv_rel_b = cand_curv
+                    fit_degree = 2
+                    fitted = True
 
         if not fitted and n_unique_strikes >= 2:
             design_l = np.column_stack((np.ones_like(k_arr), k_arr))
             coeffs_l, *_ = np.linalg.lstsq(design_l, iv_arr, rcond=None)
             c0, c1 = float(coeffs_l[0]), float(coeffs_l[1])
             if all(math.isfinite(c) for c in (c0, c1)) and IV_CLIP_MIN <= c0 <= IV_CLIP_MAX:
-                iv0_entry = c0
-                skew_rel_a = c1 / c0
-                curv_rel_b = 0.0
-                fit_degree = 1
-                fitted = True
+                cand_skew = c1 / c0
+                if abs(cand_skew) <= MAX_ABS_SKEW_REL_A:
+                    iv0_entry = c0
+                    skew_rel_a = cand_skew
+                    curv_rel_b = 0.0
+                    fit_degree = 1
+                    fitted = True
 
         if not fitted:
             nearest_strike = min(

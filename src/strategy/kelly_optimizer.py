@@ -107,6 +107,10 @@ class KellyConfig:
 
     p_null: float = 0.30
     kelly_fraction: float = 0.25
+    # CRRA relative risk aversion (gamma=1 is standard log utility). gamma=2.0
+    # was selected by the 12-seed 4-world ablation to curb single-leg/strangle
+    # lottery-ticket concentration in Worlds B/C and World D bleed.
+    risk_aversion_gamma: float = 2.0
     min_edge_bps: float = 10.0
     n_grid_points: int = 201
     max_units_cap: int = 200
@@ -124,6 +128,10 @@ class KellyConfig:
         kf = _require_non_bool_finite(self.kelly_fraction, "kelly_fraction", strictly_positive=True)
         if kf > 1.0:
             raise ValueError(f"kelly_fraction must be in (0, 1], got {kf!r}")
+
+        gamma = _require_non_bool_finite(self.risk_aversion_gamma, "risk_aversion_gamma")
+        if gamma < 1.0:
+            raise ValueError(f"risk_aversion_gamma must be >= 1.0, got {gamma!r}")
 
         _require_non_bool_finite(self.min_edge_bps, "min_edge_bps", non_negative=True)
         _require_non_bool_int(self.n_grid_points, "n_grid_points", min_value=21)
@@ -153,6 +161,97 @@ class KellyConfig:
         if self.strategy_name is not None:
             return self.strategy_name
         return f"kelly_pnull_{self.p_null:.2f}"
+
+
+def _student_t_scale_correction(df: float) -> float:
+    """Return ``sqrt((df - 2) / df)`` so a unit-variance Student-t has scale ``1.0``."""
+    if df > 2.0:
+        return math.sqrt((df - 2.0) / df)
+    return 1.0
+
+
+def _build_nig_log_return_grid(
+    forecast: SignalForecast,
+    u: np.ndarray,
+    *,
+    risk_free_rate_decimal: float,
+    dt_hold: float,
+    log_return_clip: float,
+) -> np.ndarray:
+    """Build variance-matched, carry-centered NIG quantile log returns."""
+    t_scale = _student_t_scale_correction(forecast.nig_df)
+    r_eps = np.clip(
+        forecast.nig_scale * t_scale * stats.t.ppf(u, df=forecast.nig_df),
+        -log_return_clip,
+        log_return_clip,
+    )
+    shift_eps = risk_free_rate_decimal * dt_hold - math.log(
+        float(np.mean(np.exp(r_eps)))
+    )
+    return np.clip(
+        forecast.nig_mean + r_eps + shift_eps,
+        -log_return_clip,
+        log_return_clip,
+    )
+
+
+def _build_market_null_log_return_grid(
+    smile: SmileModel,
+    u: np.ndarray,
+    *,
+    entry_dte_calendar: int,
+    exit_dte_calendar: int,
+    risk_free_rate_decimal: float,
+    log_return_clip: float,
+) -> np.ndarray:
+    """Build a martingale-centered market-anchored Gaussian null quantile grid.
+
+    Uses the tower-property residual holding variance
+    ``max(1e-8, var_w - iv_diffusive^2 * t_exit)`` and numerically centers the
+    discrete grid so ``mean(exp(r_null)) == exp(r_f * dt_hold)``.
+    """
+    t_exit = exit_dte_calendar / 365.0
+    dt_hold = (entry_dte_calendar - exit_dte_calendar) / 365.0
+    var_w = (smile.iv0_entry_decimal * smile.iv0_entry_decimal) * (
+        entry_dte_calendar / 365.0
+    )
+    var_hold = max(
+        1e-8,
+        var_w
+        - (smile.implied_diffusive_iv_decimal * smile.implied_diffusive_iv_decimal)
+        * t_exit,
+    )
+    r_raw = np.clip(
+        math.sqrt(var_hold) * stats.norm.ppf(u),
+        -log_return_clip,
+        log_return_clip,
+    )
+    forward_log = risk_free_rate_decimal * dt_hold
+    r_null = r_raw + (forward_log - math.log(float(np.mean(np.exp(r_raw)))))
+    residual = forward_log - math.log(float(np.mean(np.exp(r_null))))
+    if residual != 0.0:
+        r_null = r_null + residual
+    return np.asarray(r_null, dtype=np.float64)
+
+
+def _component_ce_log_wealth(
+    wealth: np.ndarray,
+    *,
+    risk_aversion_gamma: float,
+) -> float:
+    """Compute CRRA certainty-equivalent log wealth via stable log-sum-exp."""
+    if risk_aversion_gamma == 1.0:
+        return float(np.mean(np.log(wealth)))
+    a = 1.0 - risk_aversion_gamma
+    log_w = np.log(wealth)
+    with np.errstate(over="ignore", invalid="ignore"):
+        a_log_w = a * log_w
+    if not np.all(np.isfinite(a_log_w)):
+        # Smooth gamma -> +infinity limit: worst-outcome log wealth.
+        return float(np.min(log_w))
+    m_max = float(np.max(a_log_w))
+    log_mean_pow = m_max + math.log(float(np.mean(np.exp(a_log_w - m_max))))
+    return log_mean_pow / a
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,27 +386,38 @@ class KellyStructureOptimizer:
             override_signal_x=override_signal_x,
         )
 
-        implied_move = chain_atm_straddle_implied_move_decimal(
-            ctx.entry_chain, ctx.entry_spot_per_share
-        )
+        try:
+            implied_move = chain_atm_straddle_implied_move_decimal(
+                ctx.entry_chain, ctx.entry_spot_per_share
+            )
+        except ValueError as exc:
+            if "no strike with both call and put quotes" not in str(exc):
+                raise
+            implied_move = 0.0
         smile: SmileModel = fit_entry_smile(
             ctx.entry_chain, ctx.entry_spot_per_share, ctx.entry_iv30_decimal
         )
 
         m = cfg.n_grid_points
         u = (np.arange(m, dtype=np.float64) + 0.5) / float(m)
+        dt_hold = (ctx.entry_dte_calendar - ctx.exit_dte_calendar) / 365.0
 
-        r_nig = np.clip(
-            forecast.nig_mean + forecast.nig_scale * stats.t.ppf(u, df=forecast.nig_df),
-            -cfg.log_return_clip,
-            cfg.log_return_clip,
+        r_nig = _build_nig_log_return_grid(
+            forecast,
+            u,
+            risk_free_rate_decimal=ctx.risk_free_rate_decimal,
+            dt_hold=dt_hold,
+            log_return_clip=cfg.log_return_clip,
         )
         spots_nig = np.asarray(ctx.entry_spot_per_share * np.exp(r_nig), dtype=np.float64)
 
-        r_null = np.clip(
-            forecast.null_mean + forecast.null_scale * stats.t.ppf(u, df=forecast.null_df),
-            -cfg.log_return_clip,
-            cfg.log_return_clip,
+        r_null = _build_market_null_log_return_grid(
+            smile,
+            u,
+            entry_dte_calendar=ctx.entry_dte_calendar,
+            exit_dte_calendar=ctx.exit_dte_calendar,
+            risk_free_rate_decimal=ctx.risk_free_rate_decimal,
+            log_return_clip=cfg.log_return_clip,
         )
         spots_null = np.asarray(ctx.entry_spot_per_share * np.exp(r_null), dtype=np.float64)
 
@@ -483,12 +593,16 @@ class KellyStructureOptimizer:
                     wealth_nig = 1.0 + (fq * _pnl_nig) / sleeve_bankroll
                     if float(np.min(wealth_nig)) <= _WEALTH_DOMAIN_FLOOR:
                         return -math.inf
-                    total += w_nig * float(np.mean(np.log(wealth_nig)))
+                    total += w_nig * _component_ce_log_wealth(
+                        wealth_nig, risk_aversion_gamma=cfg.risk_aversion_gamma
+                    )
                 if w_null > 0.0:
                     wealth_null = 1.0 + (fq * _pnl_null) / sleeve_bankroll
                     if float(np.min(wealth_null)) <= _WEALTH_DOMAIN_FLOOR:
                         return -math.inf
-                    total += w_null * float(np.mean(np.log(wealth_null)))
+                    total += w_null * _component_ce_log_wealth(
+                        wealth_null, risk_aversion_gamma=cfg.risk_aversion_gamma
+                    )
                 return cfg.kelly_fraction * total
 
             lo = 0

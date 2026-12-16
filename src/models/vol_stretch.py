@@ -72,10 +72,32 @@ def compute_vol_stretch(
 ) -> VolStretchEstimate:
     """Compute point-in-time ATM implied move, weekly ATM IV, and ``stretch_rv20``."""
     w = _validate_window(window)
-    implied_move_decimal = chain_atm_straddle_implied_move_decimal(
-        ctx.entry_chain,
-        ctx.entry_spot_per_share,
-    )
+    try:
+        implied_move_decimal = chain_atm_straddle_implied_move_decimal(
+            ctx.entry_chain,
+            ctx.entry_spot_per_share,
+        )
+    except ValueError as exc:
+        if "no strike with both call and put quotes" not in str(exc):
+            raise
+        weekly_atm_iv_decimal = fit_entry_smile(
+            ctx.entry_chain,
+            ctx.entry_spot_per_share,
+            ctx.entry_iv30_decimal,
+        ).iv0_entry_decimal
+        daily_rv, sample_count = compute_trailing_rv20(ctx.price_history, window=w)
+        rv20_ann = daily_rv * math.sqrt(252.0) if daily_rv is not None else None
+        return VolStretchEstimate(
+            valid=False,
+            daily_rv_decimal=daily_rv,
+            rv20_annualized_decimal=rv20_ann,
+            rv20_sample_count=sample_count,
+            implied_move_decimal=0.0,
+            weekly_atm_iv_decimal=weekly_atm_iv_decimal,
+            stretch_rv20=None,
+            skip_reason="missing paired ATM call/put quotes",
+        )
+
     weekly_atm_iv_decimal = fit_entry_smile(
         ctx.entry_chain,
         ctx.entry_spot_per_share,
