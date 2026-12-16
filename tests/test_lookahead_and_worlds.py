@@ -100,7 +100,11 @@ def _poison_market_after_entry(
                     eps_estimate_per_share=rep.eps_estimate_per_share,
                     eps_actual_per_share=rep.eps_estimate_per_share + 99.0,
                     revenue_estimate_millions=rep.revenue_estimate_millions,
-                    revenue_actual_millions=rep.revenue_estimate_millions * 9.5,
+                    revenue_actual_millions=(
+                        rep.revenue_estimate_millions * 9.5
+                        if rep.revenue_estimate_millions is not None
+                        else None
+                    ),
                     guidance_estimate_millions=rep.guidance_estimate_millions,
                     guidance_actual_millions=(
                         rep.guidance_estimate_millions * 8.5

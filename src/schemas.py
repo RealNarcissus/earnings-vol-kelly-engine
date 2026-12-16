@@ -121,8 +121,8 @@ class EarningsReport:
     session: ReportSession
     eps_estimate_per_share: float
     eps_actual_per_share: float
-    revenue_estimate_millions: float
-    revenue_actual_millions: float
+    revenue_estimate_millions: float | None = None
+    revenue_actual_millions: float | None = None
     guidance_estimate_millions: float | None = None
     guidance_actual_millions: float | None = None
 
@@ -132,8 +132,17 @@ class EarningsReport:
         _require_non_empty(self.fiscal_quarter, "fiscal_quarter")
         _require_finite(self.eps_estimate_per_share, "eps_estimate_per_share")
         _require_finite(self.eps_actual_per_share, "eps_actual_per_share")
-        _require_positive(self.revenue_estimate_millions, "revenue_estimate_millions")
-        _require_positive(self.revenue_actual_millions, "revenue_actual_millions")
+        has_rev_est = self.revenue_estimate_millions is not None
+        has_rev_act = self.revenue_actual_millions is not None
+        if has_rev_est != has_rev_act:
+            raise ValueError(
+                "revenue_estimate_millions and revenue_actual_millions must be "
+                "both None or both set"
+            )
+        if self.revenue_estimate_millions is not None:
+            _require_positive(self.revenue_estimate_millions, "revenue_estimate_millions")
+        if self.revenue_actual_millions is not None:
+            _require_positive(self.revenue_actual_millions, "revenue_actual_millions")
         has_guide_est = self.guidance_estimate_millions is not None
         has_guide_act = self.guidance_actual_millions is not None
         if has_guide_est != has_guide_act:
@@ -153,7 +162,9 @@ class EarningsReport:
         )
 
     @property
-    def revenue_surprise_decimal(self) -> float:
+    def revenue_surprise_decimal(self) -> float | None:
+        if self.revenue_estimate_millions is None or self.revenue_actual_millions is None:
+            return None
         return (
             self.revenue_actual_millions - self.revenue_estimate_millions
         ) / self.revenue_estimate_millions

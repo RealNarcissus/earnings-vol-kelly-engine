@@ -104,7 +104,9 @@ def compute_raw_peer_composite(peer_reports: Sequence[EarningsReport]) -> float:
 
     report_means: list[float] = []
     for report in selected:
-        parts = [report.eps_surprise_decimal, report.revenue_surprise_decimal]
+        parts = [report.eps_surprise_decimal]
+        if report.revenue_surprise_decimal is not None:
+            parts.append(report.revenue_surprise_decimal)
         if report.guidance_surprise_decimal is not None:
             parts.append(report.guidance_surprise_decimal)
         report_means.append(sum(parts) / float(len(parts)))

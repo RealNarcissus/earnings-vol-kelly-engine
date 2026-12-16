@@ -340,6 +340,7 @@ def test_earnings_report_properties_and_guards() -> None:
         guidance_actual_millions=1155.0,
     )
     assert math.isclose(rep.eps_surprise_decimal, 0.10, rel_tol=1e-12)
+    assert rep.revenue_surprise_decimal is not None
     assert math.isclose(rep.revenue_surprise_decimal, 0.05, rel_tol=1e-12)
     assert rep.guidance_surprise_decimal is not None
     assert math.isclose(rep.guidance_surprise_decimal, 0.05, rel_tol=1e-12)

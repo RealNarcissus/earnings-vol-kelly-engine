@@ -745,8 +745,8 @@ def to_earnings_reports(df: pd.DataFrame) -> tuple[EarningsReport, ...]:
         session,
         eps_est,
         eps_act,
-        rev_est,
-        rev_act,
+        rev_est_raw,
+        rev_act_raw,
         guide_est_raw,
         guide_act_raw,
     ) in zip(
@@ -764,6 +764,8 @@ def to_earnings_reports(df: pd.DataFrame) -> tuple[EarningsReport, ...]:
         df["guide_act_m"],
         strict=True,
     ):
+        rev_est = None if bool(pd.isna(rev_est_raw)) else float(rev_est_raw)
+        rev_act = None if bool(pd.isna(rev_act_raw)) else float(rev_act_raw)
         guide_est = None if bool(pd.isna(guide_est_raw)) else float(guide_est_raw)
         guide_act = None if bool(pd.isna(guide_act_raw)) else float(guide_act_raw)
         records.append(
@@ -776,8 +778,8 @@ def to_earnings_reports(df: pd.DataFrame) -> tuple[EarningsReport, ...]:
                 session=cast(ReportSession, str(session)),
                 eps_estimate_per_share=float(eps_est),
                 eps_actual_per_share=float(eps_act),
-                revenue_estimate_millions=float(rev_est),
-                revenue_actual_millions=float(rev_act),
+                revenue_estimate_millions=rev_est,
+                revenue_actual_millions=rev_act,
                 guidance_estimate_millions=guide_est,
                 guidance_actual_millions=guide_act,
             )
