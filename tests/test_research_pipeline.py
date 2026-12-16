@@ -286,6 +286,9 @@ def test_forward_calibration_fast_end_to_end(tmp_path: Path) -> None:
     assert len(pool) == 24
     # Every Kelly decision in the pool was conditioned on exact frozen n_train_events == 16
     for st in pool:
+        assert st.conditioning_seed == 42
+        assert st.holding_var > 0.0
+        assert st.holding_dt_years > 0.0
         for k_name in ("kelly_naive", "kelly_null_shrunk"):
             fcast = st.decisions[k_name].forecast
             assert fcast is not None
@@ -300,8 +303,32 @@ def test_forward_calibration_fast_end_to_end(tmp_path: Path) -> None:
     assert res_a["posterior"] == res_b["posterior"]
     assert res_a["regimes"] == res_b["regimes"]
 
-    for regime_name in ("break_0pct", "break_25pct", "break_100pct"):
+    # Default 12-seed 16Q conditioning is schema-valid per state and unbiased vs seed=42 alone
+    meta = res_a["metadata"]
+    assert meta["conditioning_mode"] == "multi_seed"
+    assert meta["conditioning_seeds"] == list(range(42, 54))
+    assert meta["n_conditioning_seeds"] == 12
+    assert meta["conditioning_n_effective"] == 16
+    assert meta["n_pool_states_world_a"] == 24
+    assert meta["n_pool_states_world_d"] == 24
+    assert meta["variance_match_target_std"] == 0.0684
+    assert res_a["posterior"]["n_obs"] == 16
+    assert res_a["posterior"]["nu_n"] == 20.0
+    assert res_a["posterior"]["null_scale"] > 0.06
+    assert (
+        res_a["posterior"]["null_scale"]
+        > res_a["posterior_diagnostics"]["seed_42"]["null_scale"]
+    )
+
+    regime_names = (
+        "break_0pct",
+        "break_25pct",
+        "break_100pct_peer",
+        "break_100pct_full_efficiency",
+    )
+    for regime_name in regime_names:
         assert regime_name in res_a["regimes"]
+        assert res_a["regimes"][regime_name]["variance_match_target_std"] == 0.0684
         for s_name in ("continuous_vol_ramp", "kelly_naive", "kelly_null_shrunk"):
             s = res_a["regimes"][regime_name]["strategies"][s_name]
             for metric in ("expected_pnl", "median", "std", "p05", "p25", "p75", "p95", "skewness"):
@@ -311,10 +338,30 @@ def test_forward_calibration_fast_end_to_end(tmp_path: Path) -> None:
             assert len(s["histogram"]["counts"]) == 40
             assert len(s["histogram"]["bin_edges"]) == 41
 
-    # Expected 0% vs 100% structural-break separation on Kelly naive
-    e_0 = res_a["regimes"]["break_0pct"]["strategies"]["kelly_naive"]["expected_pnl"]
-    e_100 = res_a["regimes"]["break_100pct"]["strategies"]["kelly_naive"]["expected_pnl"]
-    assert e_0 > e_100
+    # Peer break vs. full-efficiency break separation and zero-subsidy invariants
+    e_0_naive = res_a["regimes"]["break_0pct"]["strategies"]["kelly_naive"]["expected_pnl"]
+    e_peer_naive = res_a["regimes"]["break_100pct_peer"]["strategies"]["kelly_naive"][
+        "expected_pnl"
+    ]
+    assert e_0_naive > e_peer_naive
+    assert e_0_naive > res_a["regimes"]["break_25pct"]["strategies"]["kelly_naive"][
+        "expected_pnl"
+    ]
+
+    fair_eff = res_a["regimes"]["break_100pct_full_efficiency"]
+    assert fair_eff["pool_world"] == "world_d_efficient_null"
+    e_eff_ramp = fair_eff["strategies"]["continuous_vol_ramp"]["expected_pnl"]
+    e_eff_naive = fair_eff["strategies"]["kelly_naive"]["expected_pnl"]
+    e_eff_shrunk = fair_eff["strategies"]["kelly_null_shrunk"]["expected_pnl"]
+    assert e_eff_ramp <= 250.0
+    assert e_eff_naive <= 250.0
+    assert e_eff_shrunk <= 250.0
+
+    # World-A peer break retains residual vol-timing P/L vs. true full-efficiency null
+    peer_ramp = res_a["regimes"]["break_100pct_peer"]["strategies"]["continuous_vol_ramp"][
+        "expected_pnl"
+    ]
+    assert peer_ramp > e_eff_ramp
 
 
 # ---------------------------------------------------------------------------
