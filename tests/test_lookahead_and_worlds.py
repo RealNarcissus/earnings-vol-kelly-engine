@@ -13,6 +13,8 @@ from datetime import date, timedelta
 
 import numpy as np
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from src.data.forensics_loader import (
     to_daily_bars,
@@ -20,7 +22,7 @@ from src.data.forensics_loader import (
     to_option_quotes,
 )
 from src.models.ensemble import build_event_context
-from src.pricing import bs_price
+from src.pricing import bs_price, fit_entry_smile
 from src.risk import audit_structure_risk
 from src.schemas import (
     DailyBar,
@@ -28,6 +30,7 @@ from src.schemas import (
     EventContext,
     HistoricalEventRecord,
     OptionQuote,
+    SignalForecast,
     WorldName,
 )
 from src.sim.market_generator import GeneratorConfig, generate_market
@@ -1174,3 +1177,380 @@ def test_historical_zero_atm_straddle_does_not_crash_subsequent_contexts() -> No
         obs_by_id = {obs.event_id: obs for obs in ctx_q2.training_observations}
         assert targets[0].event_id in obs_by_id
         assert obs_by_id[targets[0].event_id].entry_implied_move_decimal is None
+
+
+# ---------------------------------------------------------------------------
+# 8. Swarm Adversarial Ratchets: Efficiency Theorem, Martingale & VNM CRRA
+# ---------------------------------------------------------------------------
+
+
+def _build_fair_bs_ctx(
+    *,
+    spot: float,
+    dte_entry: int,
+    dte_exit: int,
+    sigma_event: float,
+    sigma_diff: float,
+    rel_half_spread: float,
+    risk_free_rate: float,
+) -> EventContext:
+    entry_date = date(2025, 7, 15)
+    exit_date = entry_date + timedelta(days=max(1, dte_entry - dte_exit))
+    exp_date = entry_date + timedelta(days=dte_entry)
+    t_w = dte_entry / 365.0
+    t_30 = 30.0 / 365.0
+    iv_w = math.sqrt((sigma_event**2 + (sigma_diff**2) * t_w) / t_w)
+    iv30 = math.sqrt((sigma_event**2 + (sigma_diff**2) * t_30) / t_30)
+
+    daily_step = sigma_diff / math.sqrt(252.0)
+    closes = [spot * math.exp(daily_step * (0.5 if i % 2 == 0 else -0.5)) for i in range(25)]
+    scale = spot / closes[-1]
+    closes = [c * scale for c in closes]
+    bars = tuple(
+        DailyBar(
+            ticker="EFF",
+            trade_date=entry_date - timedelta(days=len(closes) - 1 - idx),
+            open_per_share=c,
+            high_per_share=c * 1.01,
+            low_per_share=c * 0.99,
+            close_per_share=c,
+            volume_shares=1_000_000,
+            iv30_decimal=iv30,
+        )
+        for idx, c in enumerate(closes)
+    )
+
+    step = 5.0 if spot >= 200.0 else (2.5 if spot >= 50.0 else 1.0)
+    k_atm = max(step, round(spot / step) * step)
+    strikes = [round(k_atm + i * step, 4) for i in range(-9, 10) if (k_atm + i * step) > 0.0]
+    quotes: list[OptionQuote] = []
+    for k in strikes:
+        for opt in ("call", "put"):
+            mid = float(bs_price(spot, k, t_w, risk_free_rate, iv_w, opt))
+            hs = max(0.01, mid * rel_half_spread)
+            bid = max(0.0, round(mid - hs, 4))
+            ask = max(0.01, bid + 1e-4, round(mid + hs, 4))
+            quotes.append(
+                OptionQuote(
+                    ticker="EFF",
+                    quote_date=entry_date,
+                    expiration_date=exp_date,
+                    snapshot="entry",
+                    option_type=opt,
+                    strike_per_share=k,
+                    bid_per_share=bid,
+                    ask_per_share=ask,
+                    iv_decimal=round(iv_w, 6),
+                    underlying_spot_per_share=spot,
+                    dte_calendar=dte_entry,
+                )
+            )
+    return EventContext(
+        event_id="EFF_FAIR_BS",
+        ticker="EFF",
+        fiscal_quarter="2025Q3",
+        report_date=entry_date if dte_entry - dte_exit == 1 else exit_date,
+        report_session="AMC" if dte_entry - dte_exit == 1 else "BMO",
+        entry_date=entry_date,
+        exit_date=exit_date,
+        expiration_date=exp_date,
+        entry_spot_per_share=spot,
+        entry_iv30_decimal=iv30,
+        price_history=bars,
+        entry_chain=tuple(quotes),
+        peer_reports=(),
+        training_observations=(),
+        risk_free_rate_decimal=risk_free_rate,
+    )
+
+
+@given(
+    spot=st.floats(min_value=25.0, max_value=450.0, allow_nan=False, allow_infinity=False),
+    dte_entry=st.sampled_from((1, 2, 3, 5, 10)),
+    zero_exit=st.booleans(),
+    sigma_event=st.floats(
+        min_value=0.03, max_value=0.15, allow_nan=False, allow_infinity=False
+    ),
+    sigma_diff=st.floats(min_value=0.20, max_value=0.60, allow_nan=False, allow_infinity=False),
+    rel_half_spread=st.floats(
+        min_value=0.0025, max_value=0.05, allow_nan=False, allow_infinity=False
+    ),
+    risk_free_rate=st.floats(min_value=0.0, max_value=0.06, allow_nan=False, allow_infinity=False),
+)
+@settings(max_examples=100, deadline=None)
+def test_no_trade_under_efficiency_theorem_hypothesis(
+    spot: float,
+    dte_entry: int,
+    zero_exit: bool,
+    sigma_event: float,
+    sigma_diff: float,
+    rel_half_spread: float,
+    risk_free_rate: float,
+) -> None:
+    """No-Trade-Under-Efficiency: p_null=1.0 on fair flat BS chains returns NO_TRADE."""
+    dte_exit = 0 if (zero_exit or dte_entry == 1) else dte_entry - 1
+    ctx = _build_fair_bs_ctx(
+        spot=spot,
+        dte_entry=dte_entry,
+        dte_exit=dte_exit,
+        sigma_event=sigma_event,
+        sigma_diff=sigma_diff,
+        rel_half_spread=rel_half_spread,
+        risk_free_rate=risk_free_rate,
+    )
+    opt = KellyStructureOptimizer(KellyConfig(p_null=1.0, n_grid_points=101))
+    dec = opt.decide(ctx)
+    assert dec.structure_name == "NO_TRADE"
+
+
+def test_no_trade_under_efficiency_world_d_and_gamma1() -> None:
+    """Both gamma=1.0 and gamma=2.0 return 0/16 trades at p_null=1.0 across World D."""
+    m = generate_market(GeneratorConfig(world="world_d_efficient_null", n_quarters=16, seed=42))
+    bars = to_daily_bars(m.daily_bars)
+    earns = to_earnings_reports(m.earnings)
+    chains = to_option_quotes(m.option_chains)
+    targets = [r for r in earns if r.role == "target"]
+
+    for gamma in (1.0, 2.0):
+        opt = KellyStructureOptimizer(KellyConfig(p_null=1.0, risk_aversion_gamma=gamma))
+        for r in targets:
+            ctx = build_event_context(
+                bars, earns, chains, target_event_id=r.event_id, cv_mode="pit"
+            )
+            dec = opt.decide(ctx)
+            assert dec.structure_name == "NO_TRADE", (
+                f"Expected NO_TRADE at p_null=1.0 (gamma={gamma}) on {r.event_id}, "
+                f"got {dec.structure_name} ({dec.ce_log_wealth_bps:.2f} bps)"
+            )
+
+
+def test_martingale_drift_and_vnm_crra_mixture_ratchet() -> None:
+    """Verify exact martingale centering (<1e-4) and exact VNM CRRA probability linearity."""
+    from src.strategy.kelly_optimizer import (
+        _build_market_null_log_return_grid,
+        _build_nig_log_return_grid,
+        _mixture_ce_log_wealth,
+    )
+
+    u = (np.arange(201, dtype=np.float64) + 0.5) / 201.0
+    for df in (2.5, 4.0, 20.0):
+        for scale in (0.04, 0.08):
+            for r_f in (0.0, 0.05):
+                for entry_dte, exit_dte in ((2, 1), (4, 1), (1, 0)):
+                    dt_hold = (entry_dte - exit_dte) / 365.0
+                    fcast = SignalForecast(
+                        rv20_annualized_decimal=0.35,
+                        rv20_sample_count=20,
+                        weekly_atm_iv_decimal=0.80,
+                        stretch_rv20=3.0,
+                        peer_signal_x=0.0,
+                        nig_mean=0.0,
+                        nig_scale=scale,
+                        nig_df=df,
+                        kappa_n=10.0,
+                        n_train_events=6,
+                        p_null=0.30,
+                        null_scale=0.0684,
+                        null_df=10.0,
+                    )
+                    r_nig = _build_nig_log_return_grid(
+                        fcast,
+                        u,
+                        risk_free_rate_decimal=r_f,
+                        dt_hold=dt_hold,
+                        log_return_clip=4.0,
+                    )
+                    target_fwd = math.exp(r_f * dt_hold)
+                    assert abs(float(np.mean(np.exp(r_nig))) - target_fwd) < 1e-4
+
+                    ctx = _build_fair_bs_ctx(
+                        spot=100.0,
+                        dte_entry=entry_dte,
+                        dte_exit=exit_dte,
+                        sigma_event=scale,
+                        sigma_diff=0.35,
+                        rel_half_spread=0.025,
+                        risk_free_rate=r_f,
+                    )
+                    smile = fit_entry_smile(
+                        ctx.entry_chain, ctx.entry_spot_per_share, ctx.entry_iv30_decimal
+                    )
+                    r_null = _build_market_null_log_return_grid(
+                        smile,
+                        u,
+                        entry_dte_calendar=entry_dte,
+                        exit_dte_calendar=exit_dte,
+                        risk_free_rate_decimal=r_f,
+                        log_return_clip=4.0,
+                    )
+                    assert abs(float(np.mean(np.exp(r_null))) - target_fwd) < 1e-4
+
+    # Exact VNM probability-linear CRRA mixture checks across gammas
+    w_nig_arr = np.array([0.75, 0.95, 1.10, 1.35], dtype=np.float64)
+    w_null_arr = np.array([0.85, 0.98, 1.02, 1.18], dtype=np.float64)
+    w_n, w_0 = 0.70, 0.30
+    ce_log = _mixture_ce_log_wealth(
+        w_nig_arr, w_null_arr, w_nig=w_n, w_null=w_0, risk_aversion_gamma=1.0
+    )
+    ce_near = _mixture_ce_log_wealth(
+        w_nig_arr, w_null_arr, w_nig=w_n, w_null=w_0, risk_aversion_gamma=1.0 + 1e-7
+    )
+    assert math.isclose(ce_log, ce_near, rel_tol=1e-5, abs_tol=1e-7)
+
+    for g in (1.5, 2.0, 3.0):
+        got = _mixture_ce_log_wealth(
+            w_nig_arr, w_null_arr, w_nig=w_n, w_null=w_0, risk_aversion_gamma=g
+        )
+        eu = w_n * float(np.mean(w_nig_arr ** (1.0 - g))) + w_0 * float(
+            np.mean(w_null_arr ** (1.0 - g))
+        )
+        expected = math.log(eu ** (1.0 / (1.0 - g)))
+        assert math.isclose(got, expected, rel_tol=1e-12, abs_tol=1e-12)
+
+    # Brute-force vs binary search equivalence under VNM CRRA (gamma=2.0, p_null=0.30)
+    from src.pricing import price_exit_option_grid
+    from src.risk import evaluate_mark_to_market_pnl_grid, scale_legs_to_risk_cap
+    from src.strategy.kelly_optimizer import _WEALTH_DOMAIN_FLOOR
+
+    mkt = generate_market(GeneratorConfig(world="world_a_full", n_quarters=16, seed=42))
+    bars_a = to_daily_bars(mkt.daily_bars)
+    earns_a = to_earnings_reports(mkt.earnings)
+    chains_a = to_option_quotes(mkt.option_chains)
+    last_target = [r for r in earns_a if r.role == "target"][-1]
+    ctx_a = build_event_context(bars_a, earns_a, chains_a, target_event_id=last_target.event_id)
+    cfg_vnm = KellyConfig(p_null=0.30, risk_aversion_gamma=2.0, n_grid_points=51, min_edge_bps=0.0)
+    fcast_a, evals_a = KellyStructureOptimizer(cfg_vnm).evaluate_all_structures(
+        ctx_a, override_signal_x=2.0
+    )
+    active_ev = next(e for e in evals_a if e.rejected_reason is None and e.optimal_units > 0)
+    smile_a = fit_entry_smile(
+        ctx_a.entry_chain, ctx_a.entry_spot_per_share, ctx_a.entry_iv30_decimal
+    )
+    u51 = (np.arange(51, dtype=np.float64) + 0.5) / 51.0
+    dt_a = (ctx_a.entry_dte_calendar - ctx_a.exit_dte_calendar) / 365.0
+    rnig_a = _build_nig_log_return_grid(
+        fcast_a, u51, risk_free_rate_decimal=ctx_a.risk_free_rate_decimal,
+        dt_hold=dt_a, log_return_clip=cfg_vnm.log_return_clip,
+    )
+    rnull_a = _build_market_null_log_return_grid(
+        smile_a, u51, entry_dte_calendar=ctx_a.entry_dte_calendar,
+        exit_dte_calendar=ctx_a.exit_dte_calendar,
+        risk_free_rate_decimal=ctx_a.risk_free_rate_decimal,
+        log_return_clip=cfg_vnm.log_return_clip,
+    )
+    snig_a = ctx_a.entry_spot_per_share * np.exp(rnig_a)
+    snull_a = ctx_a.entry_spot_per_share * np.exp(rnull_a)
+    pnl_nig_a = evaluate_mark_to_market_pnl_grid(
+        active_ev.unit_legs,
+        np.vstack([
+            price_exit_option_grid(
+                smile_a, leg.option_type, leg.strike_per_share, snig_a,
+                ctx_a.exit_dte_calendar, ctx_a.risk_free_rate_decimal,
+            )[0]
+            for leg in active_ev.unit_legs
+        ]),
+        np.vstack([
+            price_exit_option_grid(
+                smile_a, leg.option_type, leg.strike_per_share, snig_a,
+                ctx_a.exit_dte_calendar, ctx_a.risk_free_rate_decimal,
+            )[1]
+            for leg in active_ev.unit_legs
+        ]),
+        commission_per_contract_dollars=ctx_a.commission_per_contract_dollars,
+    )
+    pnl_null_a = evaluate_mark_to_market_pnl_grid(
+        active_ev.unit_legs,
+        np.vstack([
+            price_exit_option_grid(
+                smile_a, leg.option_type, leg.strike_per_share, snull_a,
+                ctx_a.exit_dte_calendar, ctx_a.risk_free_rate_decimal,
+            )[0]
+            for leg in active_ev.unit_legs
+        ]),
+        np.vstack([
+            price_exit_option_grid(
+                smile_a, leg.option_type, leg.strike_per_share, snull_a,
+                ctx_a.exit_dte_calendar, ctx_a.risk_free_rate_decimal,
+            )[1]
+            for leg in active_ev.unit_legs
+        ]),
+        commission_per_contract_dollars=ctx_a.commission_per_contract_dollars,
+    )
+    q_cap_a = scale_legs_to_risk_cap(
+        active_ev.unit_legs,
+        max_risk_cap_dollars=ctx_a.max_risk_cap_dollars,
+        commission_per_contract_dollars=ctx_a.commission_per_contract_dollars,
+    )
+    sleeve_a = cfg_vnm.kelly_fraction * ctx_a.bankroll_dollars
+    best_q_bf, best_g_bf = 0, 0.0
+    for q_cand in range(1, min(q_cap_a, cfg_vnm.max_units_cap) + 1):
+        wn = 1.0 + q_cand * pnl_nig_a / sleeve_a
+        w0 = 1.0 + q_cand * pnl_null_a / sleeve_a
+        if float(np.min(wn)) <= _WEALTH_DOMAIN_FLOOR or float(np.min(w0)) <= _WEALTH_DOMAIN_FLOOR:
+            continue
+        g_cand = cfg_vnm.kelly_fraction * _mixture_ce_log_wealth(
+            wn, w0, w_nig=0.70, w_null=0.30, risk_aversion_gamma=2.0
+        )
+        if g_cand > best_g_bf:
+            best_g_bf, best_q_bf = g_cand, q_cand
+    assert active_ev.optimal_units == best_q_bf
+    assert math.isclose(
+        active_ev.ce_log_wealth_bps, 10_000.0 * math.expm1(best_g_bf), rel_tol=1e-10
+    )
+
+
+def test_swarm_counterexample_ratchets() -> None:
+    """Regression ratchets for Probe 1 (scenario 403) and Probe 3 (idx 360) bugs."""
+    # Probe 1 seed=1001 scenario 403: two OTM calls must stay bounded after smile degradation
+    entry_d = date(2025, 5, 12)
+    exp_d = date(2025, 5, 17)
+    spot_403 = 18.6923
+    otm_calls = (
+        OptionQuote(
+            ticker="SMILE",
+            quote_date=entry_d,
+            expiration_date=exp_d,
+            snapshot="entry",
+            option_type="call",
+            strike_per_share=34.0753,
+            bid_per_share=0.05,
+            ask_per_share=0.09,
+            iv_decimal=0.8312,
+            underlying_spot_per_share=spot_403,
+            dte_calendar=5,
+        ),
+        OptionQuote(
+            ticker="SMILE",
+            quote_date=entry_d,
+            expiration_date=exp_d,
+            snapshot="entry",
+            option_type="call",
+            strike_per_share=51.4673,
+            bid_per_share=0.01,
+            ask_per_share=0.03,
+            iv_decimal=1.3325,
+            underlying_spot_per_share=spot_403,
+            dte_calendar=5,
+        ),
+    )
+    smile_403 = fit_entry_smile(otm_calls, spot_403, 0.50)
+    assert abs(smile_403.skew_rel_a) <= 2.5
+    assert abs(smile_403.curv_rel_b) <= 6.0
+
+    # Probe 3 seed=3003 idx 360: single-sided 1-call and 1-put chains -> NO_TRADE
+    base_ctx = _build_fair_bs_ctx(
+        spot=100.0,
+        dte_entry=4,
+        dte_exit=3,
+        sigma_event=0.136823,
+        sigma_diff=0.711115,
+        rel_half_spread=0.025,
+        risk_free_rate=0.045,
+    )
+    ramp = ContinuousVolRamp()
+    kelly = KellyStructureOptimizer(KellyConfig(p_null=0.30))
+    for opt_side in ("call", "put"):
+        single_quote = next(q for q in base_ctx.entry_chain if q.option_type == opt_side)
+        single_ctx = replace(base_ctx, entry_chain=(single_quote,))
+        assert ramp.decide(single_ctx).structure_name == "NO_TRADE"
+        assert kelly.decide(single_ctx).structure_name == "NO_TRADE"

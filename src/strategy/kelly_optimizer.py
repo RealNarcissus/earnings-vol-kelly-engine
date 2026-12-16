@@ -234,24 +234,66 @@ def _build_market_null_log_return_grid(
     return np.asarray(r_null, dtype=np.float64)
 
 
+def _mixture_ce_log_wealth(
+    wealth_nig: np.ndarray | None,
+    wealth_null: np.ndarray | None,
+    *,
+    w_nig: float,
+    w_null: float,
+    risk_aversion_gamma: float,
+) -> float:
+    """Compute exact VNM CRRA certainty-equivalent log wealth over the mixture.
+
+    For ``gamma == 1.0``, returns ``w_nig * E[log W_nig] + w_null * E[log W_null]``.
+    For ``gamma > 1.0``, evaluates ``log(E_mix[W^(1 - gamma)]) / (1 - gamma)`` in
+    log-sum-exp space, preserving exact VNM linearity in mixture probabilities
+    and strict concavity in integer contract quantity ``q``.
+    """
+    active: list[tuple[float, np.ndarray]] = []
+    if w_nig > 0.0 and wealth_nig is not None:
+        active.append((w_nig, wealth_nig))
+    if w_null > 0.0 and wealth_null is not None:
+        active.append((w_null, wealth_null))
+    if not active:
+        return 0.0
+
+    total_w = sum(w for w, _ in active)
+    if risk_aversion_gamma == 1.0:
+        return sum(w * float(np.mean(np.log(wealth))) for w, wealth in active) / total_w
+
+    a = 1.0 - risk_aversion_gamma
+    log_w_list = [(w, np.log(wealth)) for w, wealth in active]
+    worst_log_w = min(float(np.min(lw)) for _, lw in log_w_list)
+    terms: list[float] = []
+    for w, log_w in log_w_list:
+        with np.errstate(over="ignore", invalid="ignore"):
+            a_log_w = a * log_w
+        if not np.all(np.isfinite(a_log_w)):
+            # Smooth gamma -> +infinity limit: worst-outcome log wealth.
+            return worst_log_w
+        m_max = float(np.max(a_log_w))
+        log_mean_pow = m_max + math.log(float(np.mean(np.exp(a_log_w - m_max))))
+        terms.append(math.log(w) + log_mean_pow)
+
+    t_max = max(terms)
+    sum_exp = sum(math.exp(t - t_max) for t in terms)
+    log_mix = t_max + math.log(sum_exp) - math.log(total_w)
+    return log_mix / a
+
+
 def _component_ce_log_wealth(
     wealth: np.ndarray,
     *,
     risk_aversion_gamma: float,
 ) -> float:
-    """Compute CRRA certainty-equivalent log wealth via stable log-sum-exp."""
-    if risk_aversion_gamma == 1.0:
-        return float(np.mean(np.log(wealth)))
-    a = 1.0 - risk_aversion_gamma
-    log_w = np.log(wealth)
-    with np.errstate(over="ignore", invalid="ignore"):
-        a_log_w = a * log_w
-    if not np.all(np.isfinite(a_log_w)):
-        # Smooth gamma -> +infinity limit: worst-outcome log wealth.
-        return float(np.min(log_w))
-    m_max = float(np.max(a_log_w))
-    log_mean_pow = m_max + math.log(float(np.mean(np.exp(a_log_w - m_max))))
-    return log_mean_pow / a
+    """Compute single-component CRRA certainty-equivalent log wealth."""
+    return _mixture_ce_log_wealth(
+        wealth,
+        None,
+        w_nig=1.0,
+        w_null=0.0,
+        risk_aversion_gamma=risk_aversion_gamma,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -588,22 +630,23 @@ class KellyStructureOptimizer:
                 if q <= 0:
                     return 0.0
                 fq = float(q)
-                total = 0.0
+                wealth_nig: np.ndarray | None = None
+                wealth_null: np.ndarray | None = None
                 if w_nig > 0.0:
                     wealth_nig = 1.0 + (fq * _pnl_nig) / sleeve_bankroll
                     if float(np.min(wealth_nig)) <= _WEALTH_DOMAIN_FLOOR:
                         return -math.inf
-                    total += w_nig * _component_ce_log_wealth(
-                        wealth_nig, risk_aversion_gamma=cfg.risk_aversion_gamma
-                    )
                 if w_null > 0.0:
                     wealth_null = 1.0 + (fq * _pnl_null) / sleeve_bankroll
                     if float(np.min(wealth_null)) <= _WEALTH_DOMAIN_FLOOR:
                         return -math.inf
-                    total += w_null * _component_ce_log_wealth(
-                        wealth_null, risk_aversion_gamma=cfg.risk_aversion_gamma
-                    )
-                return cfg.kelly_fraction * total
+                return cfg.kelly_fraction * _mixture_ce_log_wealth(
+                    wealth_nig,
+                    wealth_null,
+                    w_nig=w_nig,
+                    w_null=w_null,
+                    risk_aversion_gamma=cfg.risk_aversion_gamma,
+                )
 
             lo = 0
             hi = q_max
