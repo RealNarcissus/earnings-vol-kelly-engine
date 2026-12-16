@@ -13,7 +13,20 @@ import subprocess
 from datetime import date, timedelta
 from pathlib import Path
 
-from src.data.forensics_loader import to_daily_bars, to_earnings_reports, to_option_quotes
+import pandas as pd
+
+from research.run_benchmark import (
+    BEARISH_STRUCTURES,
+    BULLISH_STRUCTURES,
+    VOL_STRUCTURES,
+    _classify_regime,
+)
+from src.data.forensics_loader import (
+    load_and_audit_market,
+    to_daily_bars,
+    to_earnings_reports,
+    to_option_quotes,
+)
 from src.models.ensemble import build_event_context
 from src.pricing import bs_price
 from src.risk import audit_structure_risk
@@ -102,6 +115,9 @@ def test_orchestration_doc_gitignored() -> None:
     assert ignore_proc.returncode == 0, "docs/ORCHESTRATION.md must remain matched by .gitignore"
 
     tracked = _git_ls_files()
+    assert "docs/ORCHESTRATION.md" not in tracked, (
+        "docs/ORCHESTRATION.md must never be tracked in git"
+    )
     for rel_path in tracked:
         assert not rel_path.startswith("tmp/"), f"Ephemeral file tracked in git: {rel_path}"
         assert not rel_path.startswith("/tmp/"), f"Ephemeral file tracked in git: {rel_path}"
@@ -351,3 +367,51 @@ def test_mandatory_adversarial_oracles_present() -> None:
         for n in ast.walk(payoff_tree)
     )
     assert has_hypothesis_given, "Missing @given Hypothesis fuzz oracle in test_payoff_and_risk.py"
+
+
+def test_benchmark_regime_partition_matches_canonical_structures() -> None:
+    assert BULLISH_STRUCTURES.isdisjoint(BEARISH_STRUCTURES)
+    assert BULLISH_STRUCTURES.isdisjoint(VOL_STRUCTURES)
+    assert BEARISH_STRUCTURES.isdisjoint(VOL_STRUCTURES)
+    partition = BULLISH_STRUCTURES | BEARISH_STRUCTURES | VOL_STRUCTURES
+    canonical = set(CANONICAL_STRUCTURES)
+    assert partition == canonical
+
+    for s in BULLISH_STRUCTURES:
+        assert _classify_regime(s) == "bullish"
+    for s in BEARISH_STRUCTURES:
+        assert _classify_regime(s) == "bearish"
+    for s in VOL_STRUCTURES:
+        assert _classify_regime(s) == "neutral_vol"
+    assert _classify_regime("NO_TRADE") == "no_trade"
+
+
+def test_forensics_large_non_split_rally_zero_false_positives() -> None:
+    m = generate_market(GeneratorConfig(world="world_a_full", n_quarters=8, seed=42), corrupt=False)
+    bars = m.daily_bars.copy()
+    earns = m.earnings.copy()
+    chains = m.option_chains.copy()
+
+    t_dates = sorted(set(bars.loc[bars["ticker"] == "TARGET", "trade_date"]))
+    q_dates = set(chains.loc[chains["ticker"] == "TARGET", "quote_date"])
+    clean_rally = [d for d in t_dates[len(t_dates) // 2 :] if d not in q_dates]
+    rally_date = clean_rally[0]
+
+    b_mask = (bars["ticker"] == "TARGET") & (bars["trade_date"] >= rally_date)
+    for col in ("open", "high", "low", "close"):
+        bars.loc[b_mask, col] = bars.loc[b_mask, col] * 1.45
+
+    c_mask = (chains["ticker"] == "TARGET") & (chains["quote_date"] >= rally_date)
+    for col in ("underlying_spot", "strike", "bid", "ask"):
+        chains.loc[c_mask, col] = chains.loc[c_mask, col] * 1.45
+
+    res = load_and_audit_market(bars, earns, chains)
+    assert res.audit_issues == []
+    pd.testing.assert_frame_equal(res.daily_bars, bars)
+    pd.testing.assert_frame_equal(res.earnings, earns)
+    pd.testing.assert_frame_equal(res.option_chains, chains)
+
+
+def test_agents_md_conciseness_ratchet() -> None:
+    assert (REPO_ROOT / "AGENTS.md").stat().st_size <= 1024
+
