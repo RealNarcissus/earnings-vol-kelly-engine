@@ -1,12 +1,7 @@
 """4-World multi-seed stress benchmark, peer placebo, execution stress, and public semis runner.
 
 Reproduces all five frozen empirical benchmark sections into
-``research/artifacts/benchmark_results.json``:
-1. ``canonical_seed42``: All 4 worlds x (``pit``, ``loo``) with full per-quarter ledgers.
-2. ``placebo_world_a_seed42``: Deterministic peer permutation placebo on ``world_a_full``.
-3. ``multi_seed_stress_matrix``: Multi-seed PIT stress matrix across all 4 worlds.
-4. ``execution_stress_world_a_seed42``: Realized partial IV crush (0.85) + 2.0x live exit spreads.
-5. ``public_semis``: Layer A real equity read-through + Layer B modeled BS options overlay.
+``research/artifacts/benchmark_results.json``.
 """
 
 from __future__ import annotations
@@ -14,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -35,7 +31,7 @@ from src.pricing import (
     fit_entry_smile,
     predict_exit_atm_iv,
 )
-from src.risk import audit_structure_risk, compute_realized_pnl
+from src.risk import realize_decision_pnl
 from src.schemas import (
     DEFAULT_MAX_RISK_CAP_DOLLARS,
     CVMode,
@@ -46,8 +42,22 @@ from src.schemas import (
     WorldName,
 )
 from src.sim.market_generator import GeneratorConfig, generate_market
-from src.strategy.continuous_vol_ramp import ContinuousVolRamp
-from src.strategy.kelly_optimizer import KellyConfig, KellyStructureOptimizer
+from src.strategy.kelly_optimizer import (
+    BEARISH_STRUCTURES,
+    BULLISH_STRUCTURES,
+    VOL_STRUCTURES,
+    classify_structure_regime,
+    make_canonical_strategies,
+    summarize_trade_pnls,
+)
+
+__all__ = [
+    "ALL_WORLDS", "BEARISH_STRUCTURES", "BULLISH_STRUCTURES", "DEFAULT_OUT_PATH",
+    "VOL_STRUCTURES", "classify_structure_regime", "evaluate_world_run",
+    "generate_typed_world", "make_canonical_strategies", "run_benchmark",
+    "run_execution_stress_world_a", "run_multi_seed_stress_matrix",
+    "run_placebo_world_a", "stress_exit_chain",
+]
 
 ALL_WORLDS: tuple[WorldName, ...] = (
     "world_a_full",
@@ -55,87 +65,22 @@ ALL_WORLDS: tuple[WorldName, ...] = (
     "world_c_fair_vol",
     "world_d_efficient_null",
 )
-
-BULLISH_STRUCTURES: frozenset[str] = frozenset(
-    {
-        "long_atm_call",
-        "long_otm_call",
-        "bull_call_spread_atm",
-        "bull_call_spread_wide",
-        "bull_put_spread",
-    }
-)
-BEARISH_STRUCTURES: frozenset[str] = frozenset(
-    {
-        "long_atm_put",
-        "long_otm_put",
-        "bear_put_spread_atm",
-        "bear_put_spread_wide",
-        "bear_call_spread",
-    }
-)
-VOL_STRUCTURES: frozenset[str] = frozenset(
-    {
-        "long_atm_straddle",
-        "long_otm_strangle",
-        "short_iron_condor",
-        "short_iron_butterfly",
-    }
-)
-
 DEFAULT_OUT_PATH: Path = Path(__file__).resolve().parent / "artifacts" / "benchmark_results.json"
 
 
-def _classify_regime(structure_name: str) -> str:
-    if structure_name == "NO_TRADE":
-        return "no_trade"
-    if structure_name in BULLISH_STRUCTURES:
-        return "bullish"
-    if structure_name in BEARISH_STRUCTURES:
-        return "bearish"
-    if structure_name in VOL_STRUCTURES:
-        return "neutral_vol"
-    return "other"
-
-
-def make_canonical_strategies() -> dict[str, ContinuousVolRamp | KellyStructureOptimizer]:
-    """Instantiate the three fixed canonical benchmark strategy engines."""
-    return {
-        "continuous_vol_ramp": ContinuousVolRamp(),
-        "kelly_naive": KellyStructureOptimizer(
-            KellyConfig(p_null=0.0, strategy_name="kelly_naive")
-        ),
-        "kelly_null_shrunk": KellyStructureOptimizer(
-            KellyConfig(p_null=0.30, strategy_name="kelly_null_shrunk")
-        ),
-    }
-
-
-def _generate_typed_world(
-    world: WorldName,
-    *,
-    n_quarters: int,
-    seed: int,
+def generate_typed_world(
+    world: WorldName, *, n_quarters: int, seed: int, start_year: int = 2022, start_quarter: int = 1
 ) -> tuple[tuple[DailyBar, ...], tuple[EarningsReport, ...], tuple[OptionQuote, ...]]:
-    market = generate_market(
-        GeneratorConfig(world=world, n_quarters=n_quarters, seed=seed),
-        corrupt=False,
+    cfg = GeneratorConfig(
+        world=world, n_quarters=n_quarters, seed=seed,
+        start_year=start_year, start_quarter=start_quarter,
     )
+    market = generate_market(cfg, corrupt=False)
     return (
         to_daily_bars(market.daily_bars),
         to_earnings_reports(market.earnings),
         to_option_quotes(market.option_chains),
     )
-
-
-def _index_exit_chains(
-    option_chains: Sequence[OptionQuote],
-) -> dict[tuple[str, date, date], list[OptionQuote]]:
-    exit_map: dict[tuple[str, date, date], list[OptionQuote]] = {}
-    for q in option_chains:
-        if q.snapshot == "exit":
-            exit_map.setdefault((q.ticker, q.quote_date, q.expiration_date), []).append(q)
-    return exit_map
 
 
 def stress_exit_chain(
@@ -152,109 +97,42 @@ def stress_exit_chain(
         if q.dte_calendar == 0:
             stressed.append(q)
             continue
-
         base_hs = q.half_spread_per_share
         if realized_crush_ratio >= 1.0:
-            mid_new = q.mid_per_share
-            iv_new = q.iv_decimal
-            hs_new = base_hs * spread_multiplier
+            mid_new, iv_new, hs_new = q.mid_per_share, q.iv_decimal, base_hs * spread_multiplier
         else:
             iv0_exit = predict_exit_atm_iv(
-                smile,
-                q.dte_calendar,
-                term_structure_crush_ratio=realized_crush_ratio,
+                smile, q.dte_calendar, term_structure_crush_ratio=realized_crush_ratio
             )
             iv_new = float(
                 evaluate_smile_iv(
-                    iv0_exit,
-                    smile.skew_rel_a,
-                    smile.curv_rel_b,
-                    q.strike_per_share,
-                    q.underlying_spot_per_share,
+                    iv0_exit, smile.skew_rel_a, smile.curv_rel_b,
+                    q.strike_per_share, q.underlying_spot_per_share,
                 )
             )
             mid_new = float(
                 bs_price(
-                    q.underlying_spot_per_share,
-                    q.strike_per_share,
-                    q.t_years,
-                    risk_free_rate_decimal,
-                    iv_new,
-                    q.option_type,
+                    q.underlying_spot_per_share, q.strike_per_share,
+                    q.t_years, risk_free_rate_decimal, iv_new, q.option_type,
                 )
             )
             rel_hs = (base_hs / q.mid_per_share) if q.mid_per_share > 0.0 else 0.0
-            hs_base_scaled = max(base_hs, mid_new * rel_hs)
-            hs_new = hs_base_scaled * spread_multiplier
-
+            hs_new = max(base_hs, mid_new * rel_hs) * spread_multiplier
         bid_new = max(0.0, round(mid_new - hs_new, 4))
         ask_new = max(bid_new, round(mid_new + hs_new, 4))
         stressed.append(
-            OptionQuote(
-                ticker=q.ticker,
-                quote_date=q.quote_date,
-                expiration_date=q.expiration_date,
-                snapshot=q.snapshot,
-                option_type=q.option_type,
-                strike_per_share=q.strike_per_share,
-                bid_per_share=bid_new,
-                ask_per_share=ask_new,
-                iv_decimal=round(iv_new, 6),
-                underlying_spot_per_share=q.underlying_spot_per_share,
-                dte_calendar=q.dte_calendar,
-                volume_contracts=q.volume_contracts,
-                open_interest_contracts=q.open_interest_contracts,
-            )
+            replace(q, bid_per_share=bid_new, ask_per_share=ask_new, iv_decimal=round(iv_new, 6))
         )
     return stressed
 
 
 def _aggregate_ledger(ledger: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    pnls = np.asarray([float(row["realized_net_pnl_dollars"]) for row in ledger], dtype=np.float64)
-    n_events = len(ledger)
-    total_pnl = float(np.sum(pnls)) if n_events > 0 else 0.0
-    mean_pnl = total_pnl / float(n_events) if n_events > 0 else 0.0
-    ex_best = float(total_pnl - max(0.0, float(np.max(pnls)))) if n_events > 0 else 0.0
-
-    if n_events > 0:
-        cum = np.cumsum(pnls)
-        peaks = np.maximum.accumulate(np.concatenate(([0.0], cum)))[1:]
-        max_dd = float(np.max(peaks - cum))
-    else:
-        max_dd = 0.0
-
-    std_pnl = float(np.std(pnls, ddof=1)) if n_events >= 2 else 0.0
-    sharpe_per_event = (mean_pnl / std_pnl) if std_pnl > 1e-12 else 0.0
-
-    trades = [row for row in ledger if row["structure_name"] != "NO_TRADE"]
-    trade_count = len(trades)
-    vol_count = sum(1 for row in trades if row["structure_name"] in VOL_STRUCTURES)
-    directional_count = trade_count - vol_count
-    win_rate = (
-        float(sum(1 for row in trades if float(row["realized_net_pnl_dollars"]) > 0.0))
-        / float(trade_count)
-        if trade_count > 0
-        else 0.0
+    return summarize_trade_pnls(
+        [float(r["realized_net_pnl_dollars"]) for r in ledger],
+        [str(r["structure_name"]) for r in ledger],
+        [float(r["analytical_max_loss_dollars"]) for r in ledger],
+        include_sharpe=True,
     )
-    avg_max_loss = (
-        float(np.mean([float(row["analytical_max_loss_dollars"]) for row in trades]))
-        if trade_count > 0
-        else 0.0
-    )
-
-    return {
-        "n_events": n_events,
-        "total_pnl": round(total_pnl, 2),
-        "mean_pnl_per_event": round(mean_pnl, 2),
-        "ex_best_trade_pnl": round(ex_best, 2),
-        "max_drawdown": round(max_dd, 2),
-        "trade_count": trade_count,
-        "directional_count": directional_count,
-        "vol_count": vol_count,
-        "win_rate": round(win_rate, 4),
-        "avg_max_loss": round(avg_max_loss, 2),
-        "sharpe_per_event": round(sharpe_per_event, 4),
-    }
 
 
 def evaluate_world_run(
@@ -269,24 +147,19 @@ def evaluate_world_run(
     """Run all three canonical strategies on a generated market dataset."""
     strategies = make_canonical_strategies()
     target_events = sorted(
-        (r for r in earnings if r.role == "target"),
-        key=lambda r: (r.report_date, r.event_id),
+        (r for r in earnings if r.role == "target"), key=lambda r: (r.report_date, r.event_id)
     )
-    exit_map = _index_exit_chains(option_chains)
+    exit_map: dict[tuple[str, date, date], list[OptionQuote]] = {}
+    for q in option_chains:
+        if q.snapshot == "exit":
+            exit_map.setdefault((q.ticker, q.quote_date, q.expiration_date), []).append(q)
 
-    # Pre-build EventContexts once per target event.
     contexts = [
         build_event_context(
-            daily_bars,
-            earnings,
-            option_chains,
-            target_event_id=ev.event_id,
-            cv_mode=cv_mode,
+            daily_bars, earnings, option_chains, target_event_id=ev.event_id, cv_mode=cv_mode
         )
         for ev in target_events
     ]
-
-    # Pre-compute vol stretch and optional stressed exit chains per event.
     stretches: list[float] = []
     exit_chains_for_eval: list[list[OptionQuote]] = []
     for ctx in contexts:
@@ -300,11 +173,8 @@ def evaluate_world_run(
             )
             exit_chains_for_eval.append(
                 stress_exit_chain(
-                    base_exit,
-                    smile,
-                    ctx.risk_free_rate_decimal,
-                    realized_crush_ratio=crush_ratio,
-                    spread_multiplier=spread_mult,
+                    base_exit, smile, ctx.risk_free_rate_decimal,
+                    realized_crush_ratio=crush_ratio, spread_multiplier=spread_mult,
                 )
             )
         else:
@@ -315,58 +185,36 @@ def evaluate_world_run(
         ledger: list[dict[str, Any]] = []
         cum_pnl = 0.0
         for idx, ctx in enumerate(contexts):
-            decision: TradeDecision = engine.decide(ctx)
-            if decision.structure_name == "NO_TRADE":
-                net_pnl = 0.0
-            else:
-                audit_structure_risk(
-                    decision.legs,
-                    max_risk_cap_dollars=ctx.max_risk_cap_dollars,
-                    commission_per_contract_dollars=ctx.commission_per_contract_dollars,
-                    strict=True,
-                )
-                realized = compute_realized_pnl(
-                    decision.legs,
-                    exit_chains_for_eval[idx],
-                    commission_per_contract_dollars=ctx.commission_per_contract_dollars,
-                )
-                net_pnl = realized.net_pnl_dollars
-
-            cum_pnl += net_pnl
-            peer_x = (
-                decision.forecast.peer_signal_x if decision.forecast is not None else 0.0
+            dec: TradeDecision = engine.decide(ctx)
+            net_pnl = realize_decision_pnl(
+                dec, exit_chains_for_eval[idx], max_risk_cap_dollars=ctx.max_risk_cap_dollars,
+                commission_per_contract_dollars=ctx.commission_per_contract_dollars,
             )
+            cum_pnl += net_pnl
+            peer_x = dec.forecast.peer_signal_x if dec.forecast is not None else 0.0
             ledger.append(
                 {
-                    "event_id": ctx.event_id,
-                    "fiscal_quarter": ctx.fiscal_quarter,
+                    "event_id": ctx.event_id, "fiscal_quarter": ctx.fiscal_quarter,
                     "entry_date": ctx.entry_date.isoformat(),
                     "exit_date": ctx.exit_date.isoformat(),
-                    "structure_name": decision.structure_name,
-                    "quantity_units": decision.quantity_units,
-                    "analytical_max_loss_dollars": round(decision.analytical_max_loss_dollars, 2),
+                    "structure_name": dec.structure_name, "quantity_units": dec.quantity_units,
+                    "analytical_max_loss_dollars": round(dec.analytical_max_loss_dollars, 2),
                     "realized_net_pnl_dollars": round(net_pnl, 2),
                     "cumulative_pnl_dollars": round(cum_pnl, 2),
-                    "peer_signal_x": round(peer_x, 6),
-                    "stretch_rv20": round(stretches[idx], 4),
-                    "regime": _classify_regime(decision.structure_name),
+                    "peer_signal_x": round(peer_x, 6), "stretch_rv20": round(stretches[idx], 4),
+                    "regime": classify_structure_regime(dec.structure_name),
                 }
             )
-
         summary = _aggregate_ledger(ledger)
-        if include_ledger:
-            out[strat_name] = {"summary": summary, "ledger": ledger}
-        else:
-            out[strat_name] = {"summary": summary}
-
+        out[strat_name] = (
+            {"summary": summary, "ledger": ledger} if include_ledger else {"summary": summary}
+        )
     return out
 
 
 def _permute_market_peer_earnings(
-    earnings: Sequence[EarningsReport],
-    rng: np.random.Generator,
+    earnings: Sequence[EarningsReport], rng: np.random.Generator
 ) -> tuple[EarningsReport, ...]:
-    """Permute peer fundamental payloads across quarters preserving PIT dates and sessions."""
     by_ticker_indices: dict[str, list[int]] = {}
     for idx, rep in enumerate(earnings):
         if rep.role != "target":
@@ -375,172 +223,121 @@ def _permute_market_peer_earnings(
     out = list(earnings)
     for indices in by_ticker_indices.values():
         perm = rng.permutation(len(indices))
-        payloads = [
-            (
-                earnings[i].eps_estimate_per_share,
-                earnings[i].eps_actual_per_share,
-                earnings[i].revenue_estimate_millions,
-                earnings[i].revenue_actual_millions,
-                earnings[i].guidance_estimate_millions,
-                earnings[i].guidance_actual_millions,
-            )
-            for i in indices
-        ]
+        src_reps = [earnings[i] for i in indices]
         for dst_pos, dst_idx in enumerate(indices):
-            orig = earnings[dst_idx]
-            eps_e, eps_a, rev_e, rev_a, guide_e, guide_a = payloads[int(perm[dst_pos])]
-            out[dst_idx] = EarningsReport(
-                event_id=orig.event_id,
-                ticker=orig.ticker,
-                role=orig.role,
-                fiscal_quarter=orig.fiscal_quarter,
-                report_date=orig.report_date,
-                session=orig.session,
-                eps_estimate_per_share=eps_e,
-                eps_actual_per_share=eps_a,
-                revenue_estimate_millions=rev_e,
-                revenue_actual_millions=rev_a,
-                guidance_estimate_millions=guide_e,
-                guidance_actual_millions=guide_a,
+            src = src_reps[int(perm[dst_pos])]
+            out[dst_idx] = replace(
+                earnings[dst_idx],
+                eps_estimate_per_share=src.eps_estimate_per_share,
+                eps_actual_per_share=src.eps_actual_per_share,
+                revenue_estimate_millions=src.revenue_estimate_millions,
+                revenue_actual_millions=src.revenue_actual_millions,
+                guidance_estimate_millions=src.guidance_estimate_millions,
+                guidance_actual_millions=src.guidance_actual_millions,
             )
     return tuple(out)
 
 
 def run_placebo_world_a(
-    *,
-    n_quarters: int = 16,
-    n_shuffles: int = 100,
-    seed: int = 42,
+    *, n_quarters: int = 16, n_shuffles: int = 100, seed: int = 42
 ) -> dict[str, Any]:
     """Run deterministic peer permutation placebo on ``world_a_full`` (PIT)."""
-    daily_bars, earnings, option_chains = _generate_typed_world(
-        "world_a_full", n_quarters=n_quarters, seed=seed
-    )
-    obs = evaluate_world_run(
-        daily_bars, earnings, option_chains, cv_mode="pit", include_ledger=False
-    )
+    bars, earnings, chains = generate_typed_world("world_a_full", n_quarters=n_quarters, seed=seed)
+    obs = evaluate_world_run(bars, earnings, chains, cv_mode="pit", include_ledger=False)
     strat_names = list(obs.keys())
     placebo_pnls: dict[str, list[float]] = {name: [] for name in strat_names}
 
     rng = np.random.default_rng(seed + 7777)
     for _ in range(n_shuffles):
-        perm_earnings = _permute_market_peer_earnings(earnings, rng)
-        res = evaluate_world_run(
-            daily_bars, perm_earnings, option_chains, cv_mode="pit", include_ledger=False
-        )
+        perm_e = _permute_market_peer_earnings(earnings, rng)
+        res = evaluate_world_run(bars, perm_e, chains, cv_mode="pit", include_ledger=False)
         for name in strat_names:
             placebo_pnls[name].append(float(res[name]["summary"]["total_pnl"]))
 
-    out: dict[str, Any] = {
+    strats_out: dict[str, Any] = {}
+    for name in strat_names:
+        obs_pnl = float(obs[name]["summary"]["total_pnl"])
+        arr = np.asarray(placebo_pnls[name], dtype=np.float64)
+        p_std = float(np.std(arr)) if arr.size > 0 else 0.0
+        if name == "continuous_vol_ramp" and p_std != 0.0:
+            raise AssertionError(f"ContinuousVolRamp placebo variance != 0: std={p_std}")
+        strats_out[name] = {
+            "observed_pnl": round(obs_pnl, 2),
+            "placebo_mean": round(float(np.mean(arr)) if arr.size > 0 else 0.0, 2),
+            "placebo_std": round(p_std, 6),
+            "placebo_p95": round(float(np.percentile(arr, 95.0)) if arr.size > 0 else 0.0, 2),
+            "p_value": round((1.0 + float(np.sum(arr >= obs_pnl))) / float(n_shuffles + 1), 6),
+            "n_shuffles": n_shuffles,
+        }
+    return {
         "world": "world_a_full",
         "seed": seed,
         "cv_mode": "pit",
         "n_quarters": n_quarters,
         "n_shuffles": n_shuffles,
-        "strategies": {},
+        "strategies": strats_out,
     }
-    for name in strat_names:
-        obs_pnl = float(obs[name]["summary"]["total_pnl"])
-        arr = np.asarray(placebo_pnls[name], dtype=np.float64)
-        p_mean = float(np.mean(arr)) if arr.size > 0 else 0.0
-        p_std = float(np.std(arr)) if arr.size > 0 else 0.0
-        p_95 = float(np.percentile(arr, 95.0)) if arr.size > 0 else 0.0
-        exceed = int(np.sum(arr >= obs_pnl))
-        p_val = (1.0 + float(exceed)) / float(n_shuffles + 1)
-
-        if name == "continuous_vol_ramp" and p_std != 0.0:
-            raise AssertionError(
-                f"ContinuousVolRamp violated peer-invariance in placebo: std={p_std}"
-            )
-
-        out["strategies"][name] = {
-            "observed_pnl": round(obs_pnl, 2),
-            "placebo_mean": round(p_mean, 2),
-            "placebo_std": round(p_std, 6),
-            "placebo_p95": round(p_95, 2),
-            "p_value": round(p_val, 6),
-            "n_shuffles": n_shuffles,
-        }
-    return out
 
 
 def run_multi_seed_stress_matrix(
-    *,
-    n_seeds: int = 12,
-    n_quarters: int = 16,
-    base_seed: int = 42,
+    *, n_seeds: int = 12, n_quarters: int = 16, base_seed: int = 42
 ) -> dict[str, Any]:
     """Run multi-seed PIT stress matrix across all four research worlds."""
     seeds = [base_seed + i for i in range(n_seeds)]
-    matrix: dict[str, Any] = {
-        "cv_mode": "pit",
-        "n_seeds": n_seeds,
-        "n_quarters_per_seed": n_quarters,
-        "total_quarters_per_world": n_seeds * n_quarters,
-        "seeds": seeds,
-        "worlds": {},
-    }
-
     strat_names = list(make_canonical_strategies().keys())
+    total_quarters = n_seeds * n_quarters
+    worlds_out: dict[str, Any] = {}
 
     for world in ALL_WORLDS:
-        per_strat_runs: dict[str, list[dict[str, Any]]] = {name: [] for name in strat_names}
+        per_strat: dict[str, list[dict[str, Any]]] = {name: [] for name in strat_names}
         for s in seeds:
-            bars, earns, chains = _generate_typed_world(world, n_quarters=n_quarters, seed=s)
+            bars, earns, chains = generate_typed_world(world, n_quarters=n_quarters, seed=s)
             res = evaluate_world_run(bars, earns, chains, cv_mode="pit", include_ledger=False)
             for name in strat_names:
-                per_strat_runs[name].append(res[name]["summary"])
+                per_strat[name].append(res[name]["summary"])
 
         world_summary: dict[str, Any] = {}
         for name in strat_names:
-            runs = per_strat_runs[name]
+            runs = per_strat[name]
             totals = np.asarray([float(r["total_pnl"]) for r in runs], dtype=np.float64)
-            ex_bests = np.asarray([float(r["ex_best_trade_pnl"]) for r in runs], dtype=np.float64)
             dds = np.asarray([float(r["max_drawdown"]) for r in runs], dtype=np.float64)
-            t_counts = np.asarray([int(r["trade_count"]) for r in runs], dtype=np.float64)
-
-            total_trades = int(sum(int(r["trade_count"]) for r in runs))
-            total_dir = int(sum(int(r["directional_count"]) for r in runs))
-            total_vol = int(sum(int(r["vol_count"]) for r in runs))
-            total_quarters = n_seeds * n_quarters
-
-            # Mean risk utilization across all events: sum(trade_count * avg_max_loss) / (Q * cap)
-            total_risk_deployed = sum(
-                float(r["trade_count"]) * float(r["avg_max_loss"]) for r in runs
-            )
-            mean_risk_util = (
-                total_risk_deployed / (float(total_quarters) * DEFAULT_MAX_RISK_CAP_DOLLARS)
-                if total_quarters > 0
-                else 0.0
-            )
-
+            total_trades = sum(int(r["trade_count"]) for r in runs)
+            total_dir = sum(int(r["directional_count"]) for r in runs)
+            total_vol = sum(int(r["vol_count"]) for r in runs)
+            deployed = sum(float(r["trade_count"]) * float(r["avg_max_loss"]) for r in runs)
             world_summary[name] = {
-                "n_seeds": n_seeds,
-                "total_quarters": total_quarters,
+                "n_seeds": n_seeds, "total_quarters": total_quarters,
                 "mean_total_pnl": round(float(np.mean(totals)), 2),
                 "median_total_pnl": round(float(np.median(totals)), 2),
                 "std_total_pnl": round(float(np.std(totals, ddof=1)) if n_seeds >= 2 else 0.0, 2),
-                "mean_pnl_per_event": round(
-                    float(np.sum(totals)) / float(total_quarters), 2
+                "mean_pnl_per_event": round(float(np.sum(totals)) / float(total_quarters), 2),
+                "mean_ex_best_trade_pnl": round(
+                    float(np.mean([float(r["ex_best_trade_pnl"]) for r in runs])), 2
                 ),
-                "mean_ex_best_trade_pnl": round(float(np.mean(ex_bests)), 2),
                 "mean_max_drawdown": round(float(np.mean(dds)), 2),
                 "positive_seed_rate": round(float(np.mean(totals > 0.0)), 4),
-                "mean_trade_count": round(float(np.mean(t_counts)), 2),
-                "directional_share": round(
-                    float(total_dir) / float(total_trades), 4
+                "mean_trade_count": round(float(total_trades) / float(n_seeds), 2),
+                "directional_share": (
+                    round(total_dir / total_trades, 4) if total_trades > 0 else 0.0
+                ),
+                "vol_share": round(total_vol / total_trades, 4) if total_trades > 0 else 0.0,
+                "mean_risk_utilization": round(
+                    deployed / (float(total_quarters) * DEFAULT_MAX_RISK_CAP_DOLLARS), 4
                 )
-                if total_trades > 0
+                if total_quarters > 0
                 else 0.0,
-                "vol_share": round(float(total_vol) / float(total_trades), 4)
-                if total_trades > 0
-                else 0.0,
-                "mean_risk_utilization": round(mean_risk_util, 4),
                 "per_seed_total_pnls": [round(float(x), 2) for x in totals],
             }
-        matrix["worlds"][world] = world_summary
+        worlds_out[world] = world_summary
 
-    return matrix
+    return {
+        "cv_mode": "pit",
+        "n_seeds": n_seeds,
+        "n_quarters_per_seed": n_quarters,
+        "total_quarters_per_world": total_quarters,
+        "seeds": seeds,
+        "worlds": worlds_out,
+    }
 
 
 def run_execution_stress_world_a(
@@ -551,10 +348,8 @@ def run_execution_stress_world_a(
     spread_multiplier: float = 2.0,
 ) -> dict[str, Any]:
     """Compare baseline vs. realized stressed exit execution on ``world_a_full`` (PIT)."""
-    bars, earns, chains = _generate_typed_world("world_a_full", n_quarters=n_quarters, seed=seed)
-    baseline = evaluate_world_run(
-        bars, earns, chains, cv_mode="pit", include_ledger=False, execution_stress=None
-    )
+    bars, earns, chains = generate_typed_world("world_a_full", n_quarters=n_quarters, seed=seed)
+    base = evaluate_world_run(bars, earns, chains, cv_mode="pit", include_ledger=False)
     stressed = evaluate_world_run(
         bars,
         earns,
@@ -563,18 +358,18 @@ def run_execution_stress_world_a(
         include_ledger=False,
         execution_stress=(realized_crush_ratio, spread_multiplier),
     )
-
-    strategies_out: dict[str, Any] = {}
-    for name in baseline:
-        base_s = baseline[name]["summary"]
-        stress_s = stressed[name]["summary"]
-        delta_pnl = float(stress_s["total_pnl"]) - float(base_s["total_pnl"])
-        strategies_out[name] = {
-            "baseline": base_s,
-            "stressed": stress_s,
-            "delta_total_pnl": round(delta_pnl, 2),
+    strategies_out = {
+        name: {
+            "baseline": base[name]["summary"],
+            "stressed": stressed[name]["summary"],
+            "delta_total_pnl": round(
+                float(stressed[name]["summary"]["total_pnl"])
+                - float(base[name]["summary"]["total_pnl"]),
+                2,
+            ),
         }
-
+        for name in base
+    }
     return {
         "world": "world_a_full",
         "seed": seed,
@@ -597,22 +392,11 @@ def run_benchmark(
     """Execute the complete 5-section empirical benchmark and optionally freeze to JSON."""
     canonical_seed42: dict[str, Any] = {}
     for world in ALL_WORLDS:
-        bars, earns, chains = _generate_typed_world(world, n_quarters=n_quarters, seed=42)
+        bars, earns, chains = generate_typed_world(world, n_quarters=n_quarters, seed=42)
         canonical_seed42[world] = {
-            "pit": evaluate_world_run(bars, earns, chains, cv_mode="pit", include_ledger=True),
-            "loo": evaluate_world_run(bars, earns, chains, cv_mode="loo", include_ledger=True),
+            mode: evaluate_world_run(bars, earns, chains, cv_mode=mode, include_ledger=True)
+            for mode in ("pit", "loo")
         }
-
-    placebo = run_placebo_world_a(n_quarters=n_quarters, n_shuffles=n_shuffles, seed=42)
-    stress_matrix = run_multi_seed_stress_matrix(
-        n_seeds=n_seeds, n_quarters=n_quarters, base_seed=42
-    )
-    exec_stress = run_execution_stress_world_a(
-        n_quarters=n_quarters,
-        seed=42,
-        realized_crush_ratio=0.85,
-        spread_multiplier=2.0,
-    )
 
     public_semis_out: dict[str, Any] | None = None
     if not skip_public_semis:
@@ -637,16 +421,20 @@ def run_benchmark(
             "strategies": list(make_canonical_strategies().keys()),
         },
         "canonical_seed42": canonical_seed42,
-        "placebo_world_a_seed42": placebo,
-        "multi_seed_stress_matrix": stress_matrix,
-        "execution_stress_world_a_seed42": exec_stress,
+        "placebo_world_a_seed42": run_placebo_world_a(
+            n_quarters=n_quarters, n_shuffles=n_shuffles, seed=42
+        ),
+        "multi_seed_stress_matrix": run_multi_seed_stress_matrix(
+            n_seeds=n_seeds, n_quarters=n_quarters, base_seed=42
+        ),
+        "execution_stress_world_a_seed42": run_execution_stress_world_a(
+            n_quarters=n_quarters, seed=42, realized_crush_ratio=0.85, spread_multiplier=2.0
+        ),
         "public_semis": public_semis_out,
     }
-
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-
     return payload
 
 

@@ -11,28 +11,8 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-import numpy as np
-
+from src.numeric import require_finite
 from src.schemas import EarningsReport, HistoricalEventRecord
-
-
-def _require_non_bool_finite(
-    value: object,
-    name: str,
-    *,
-    strictly_positive: bool = False,
-) -> float:
-    if isinstance(value, (bool, np.bool_, str, bytes, bytearray)):
-        raise ValueError(f"{name} must be a real number, got {type(value).__name__}")
-    try:
-        out = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError(f"{name} must be a finite real number") from exc
-    if not math.isfinite(out):
-        raise ValueError(f"{name} must be finite, got {out!r}")
-    if strictly_positive and out <= 0.0:
-        raise ValueError(f"{name} must be > 0, got {out!r}")
-    return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,16 +27,15 @@ class NIGPrior:
     composite_scale_nu0: float = 4.0
 
     def __post_init__(self) -> None:
-        _require_non_bool_finite(self.beta0, "beta0")
-        _require_non_bool_finite(self.kappa0, "kappa0", strictly_positive=True)
-        _require_non_bool_finite(self.nu0, "nu0", strictly_positive=True)
-        _require_non_bool_finite(self.s0, "s0", strictly_positive=True)
-        _require_non_bool_finite(
-            self.composite_scale_prior, "composite_scale_prior", strictly_positive=True
-        )
-        _require_non_bool_finite(
-            self.composite_scale_nu0, "composite_scale_nu0", strictly_positive=True
-        )
+        require_finite(self.beta0, "beta0")
+        for name, val in (
+            ("kappa0", self.kappa0),
+            ("nu0", self.nu0),
+            ("s0", self.s0),
+            ("composite_scale_prior", self.composite_scale_prior),
+            ("composite_scale_nu0", self.composite_scale_nu0),
+        ):
+            require_finite(val, name, strictly_positive=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,14 +72,13 @@ class NIGPredictive:
 def compute_raw_peer_composite(peer_reports: Sequence[EarningsReport]) -> float:
     """Compute equal-weighted raw surprise composite across public peer reports.
 
-    Prefers reports with ``role == "peer_primary"``; falls back to all provided
-    ``peer_reports`` if none are primary; returns ``0.0`` if empty.
+    Prefers ``role == 'peer_primary'``; falls back to all reports if none are primary.
     """
     if not peer_reports:
         return 0.0
 
     primary = [r for r in peer_reports if r.role == "peer_primary"]
-    selected = primary if primary else list(peer_reports)
+    selected = primary or list(peer_reports)
 
     report_means: list[float] = []
     for report in selected:
@@ -122,31 +100,21 @@ def fit_nig_posterior(
     n = len(training_observations)
     if n == 0:
         return NIGPosterior(
-            n_obs=0,
-            beta_n=prior.beta0,
-            kappa_n=prior.kappa0,
-            nu_n=prior.nu0,
-            s_n=prior.s0,
-            null_scale=prior.s0,
-            null_df=prior.nu0,
-            composite_rms_scale=prior.composite_scale_prior,
+            0, prior.beta0, prior.kappa0, prior.nu0,
+            prior.s0, prior.s0, prior.nu0, prior.composite_scale_prior,
         )
     c_vals = [compute_raw_peer_composite(obs.peer_reports) for obs in training_observations]
     r_vals = [obs.realized_log_return for obs in training_observations]
 
     composite_rms_scale = math.sqrt(
-        (
-            prior.composite_scale_nu0 * (prior.composite_scale_prior**2)
-            + sum(c * c for c in c_vals)
-        )
+        (prior.composite_scale_nu0 * (prior.composite_scale_prior**2) + sum(c * c for c in c_vals))
         / (prior.composite_scale_nu0 + float(n))
     )
     x_vals = [c / composite_rms_scale for c in c_vals]
 
     kappa_n = prior.kappa0 + sum(x * x for x in x_vals)
     beta_n = (
-        prior.kappa0 * prior.beta0
-        + sum(x * r for x, r in zip(x_vals, r_vals, strict=True))
+        prior.kappa0 * prior.beta0 + sum(x * r for x, r in zip(x_vals, r_vals, strict=True))
     ) / kappa_n
     nu_n = prior.nu0 + float(n)
 
@@ -156,20 +124,9 @@ def fit_nig_posterior(
         + prior.kappa0 * ((beta_n - prior.beta0) ** 2)
     )
     s_n = math.sqrt(sse_post / nu_n)
+    null_scale = math.sqrt((prior.nu0 * (prior.s0**2) + sum(r * r for r in r_vals)) / nu_n)
 
-    null_df = prior.nu0 + float(n)
-    null_scale = math.sqrt((prior.nu0 * (prior.s0**2) + sum(r * r for r in r_vals)) / null_df)
-
-    return NIGPosterior(
-        n_obs=n,
-        beta_n=beta_n,
-        kappa_n=kappa_n,
-        nu_n=nu_n,
-        s_n=s_n,
-        null_scale=null_scale,
-        null_df=null_df,
-        composite_rms_scale=composite_rms_scale,
-    )
+    return NIGPosterior(n, beta_n, kappa_n, nu_n, s_n, null_scale, nu_n, composite_rms_scale)
 
 
 def predict_nig_mixture(
@@ -180,15 +137,13 @@ def predict_nig_mixture(
     override_signal_x: float | None = None,
 ) -> NIGPredictive:
     """Produce Student-t NIG predictive and null-mixture components for an event."""
-    p_null_val = _require_non_bool_finite(p_null, "p_null")
-    if not (0.0 <= p_null_val <= 1.0):
-        raise ValueError(f"p_null must be in [0, 1], got {p_null_val!r}")
-
+    p_null_val = require_finite(p_null, "p_null", bounds=(0.0, 1.0))
     raw_c = compute_raw_peer_composite(peer_reports)
-    if override_signal_x is not None:
-        x = _require_non_bool_finite(override_signal_x, "override_signal_x")
-    else:
-        x = raw_c / posterior.composite_rms_scale
+    x = (
+        require_finite(override_signal_x, "override_signal_x")
+        if override_signal_x is not None
+        else raw_c / posterior.composite_rms_scale
+    )
 
     nig_mean = posterior.beta_n * x
     nig_scale = posterior.s_n * math.hypot(1.0, abs(x) / math.sqrt(posterior.kappa_n))
@@ -199,15 +154,6 @@ def predict_nig_mixture(
         )
 
     return NIGPredictive(
-        raw_composite_decimal=raw_c,
-        peer_signal_x=x,
-        nig_mean=nig_mean,
-        nig_scale=nig_scale,
-        nig_df=posterior.nu_n,
-        kappa_n=posterior.kappa_n,
-        n_train_events=posterior.n_obs,
-        null_mean=0.0,
-        null_scale=posterior.null_scale,
-        null_df=posterior.null_df,
-        p_null=p_null_val,
+        raw_c, x, nig_mean, nig_scale, posterior.nu_n, posterior.kappa_n,
+        posterior.n_obs, 0.0, posterior.null_scale, posterior.null_df, p_null_val,
     )

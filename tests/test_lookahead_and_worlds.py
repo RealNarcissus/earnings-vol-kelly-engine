@@ -1327,9 +1327,9 @@ def test_no_trade_under_efficiency_world_d_and_gamma1() -> None:
 def test_martingale_drift_and_vnm_crra_mixture_ratchet() -> None:
     """Verify exact martingale centering (<1e-4) and exact VNM CRRA probability linearity."""
     from src.strategy.kelly_optimizer import (
-        _build_market_null_log_return_grid,
-        _build_nig_log_return_grid,
-        _mixture_ce_log_wealth,
+        build_market_null_log_return_grid,
+        build_nig_log_return_grid,
+        mixture_ce_log_wealth,
     )
 
     u = (np.arange(201, dtype=np.float64) + 0.5) / 201.0
@@ -1353,7 +1353,7 @@ def test_martingale_drift_and_vnm_crra_mixture_ratchet() -> None:
                         null_scale=0.0684,
                         null_df=10.0,
                     )
-                    r_nig = _build_nig_log_return_grid(
+                    r_nig = build_nig_log_return_grid(
                         fcast,
                         u,
                         risk_free_rate_decimal=r_f,
@@ -1375,7 +1375,7 @@ def test_martingale_drift_and_vnm_crra_mixture_ratchet() -> None:
                     smile = fit_entry_smile(
                         ctx.entry_chain, ctx.entry_spot_per_share, ctx.entry_iv30_decimal
                     )
-                    r_null = _build_market_null_log_return_grid(
+                    r_null = build_market_null_log_return_grid(
                         smile,
                         u,
                         entry_dte_calendar=entry_dte,
@@ -1389,16 +1389,16 @@ def test_martingale_drift_and_vnm_crra_mixture_ratchet() -> None:
     w_nig_arr = np.array([0.75, 0.95, 1.10, 1.35], dtype=np.float64)
     w_null_arr = np.array([0.85, 0.98, 1.02, 1.18], dtype=np.float64)
     w_n, w_0 = 0.70, 0.30
-    ce_log = _mixture_ce_log_wealth(
+    ce_log = mixture_ce_log_wealth(
         w_nig_arr, w_null_arr, w_nig=w_n, w_null=w_0, risk_aversion_gamma=1.0
     )
-    ce_near = _mixture_ce_log_wealth(
+    ce_near = mixture_ce_log_wealth(
         w_nig_arr, w_null_arr, w_nig=w_n, w_null=w_0, risk_aversion_gamma=1.0 + 1e-7
     )
     assert math.isclose(ce_log, ce_near, rel_tol=1e-5, abs_tol=1e-7)
 
     for g in (1.5, 2.0, 3.0):
-        got = _mixture_ce_log_wealth(
+        got = mixture_ce_log_wealth(
             w_nig_arr, w_null_arr, w_nig=w_n, w_null=w_0, risk_aversion_gamma=g
         )
         eu = w_n * float(np.mean(w_nig_arr ** (1.0 - g))) + w_0 * float(
@@ -1410,7 +1410,7 @@ def test_martingale_drift_and_vnm_crra_mixture_ratchet() -> None:
     # Brute-force vs binary search equivalence under VNM CRRA (gamma=2.0, p_null=0.30)
     from src.pricing import price_exit_option_grid
     from src.risk import evaluate_mark_to_market_pnl_grid, scale_legs_to_risk_cap
-    from src.strategy.kelly_optimizer import _WEALTH_DOMAIN_FLOOR
+    from src.strategy.kelly_optimizer import WEALTH_DOMAIN_FLOOR
 
     mkt = generate_market(GeneratorConfig(world="world_a_full", n_quarters=16, seed=42))
     bars_a = to_daily_bars(mkt.daily_bars)
@@ -1428,11 +1428,11 @@ def test_martingale_drift_and_vnm_crra_mixture_ratchet() -> None:
     )
     u51 = (np.arange(51, dtype=np.float64) + 0.5) / 51.0
     dt_a = (ctx_a.entry_dte_calendar - ctx_a.exit_dte_calendar) / 365.0
-    rnig_a = _build_nig_log_return_grid(
+    rnig_a = build_nig_log_return_grid(
         fcast_a, u51, risk_free_rate_decimal=ctx_a.risk_free_rate_decimal,
         dt_hold=dt_a, log_return_clip=cfg_vnm.log_return_clip,
     )
-    rnull_a = _build_market_null_log_return_grid(
+    rnull_a = build_market_null_log_return_grid(
         smile_a, u51, entry_dte_calendar=ctx_a.entry_dte_calendar,
         exit_dte_calendar=ctx_a.exit_dte_calendar,
         risk_free_rate_decimal=ctx_a.risk_free_rate_decimal,
@@ -1486,9 +1486,9 @@ def test_martingale_drift_and_vnm_crra_mixture_ratchet() -> None:
     for q_cand in range(1, min(q_cap_a, cfg_vnm.max_units_cap) + 1):
         wn = 1.0 + q_cand * pnl_nig_a / sleeve_a
         w0 = 1.0 + q_cand * pnl_null_a / sleeve_a
-        if float(np.min(wn)) <= _WEALTH_DOMAIN_FLOOR or float(np.min(w0)) <= _WEALTH_DOMAIN_FLOOR:
+        if float(np.min(wn)) <= WEALTH_DOMAIN_FLOOR or float(np.min(w0)) <= WEALTH_DOMAIN_FLOOR:
             continue
-        g_cand = cfg_vnm.kelly_fraction * _mixture_ce_log_wealth(
+        g_cand = cfg_vnm.kelly_fraction * mixture_ce_log_wealth(
             wn, w0, w_nig=0.70, w_null=0.30, risk_aversion_gamma=2.0
         )
         if g_cand > best_g_bf:

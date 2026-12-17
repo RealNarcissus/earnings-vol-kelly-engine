@@ -15,14 +15,14 @@ import pandas as pd
 import pytest
 
 from research.forward_calibration import (
-    _build_forward_pool,
-    _extract_completed_history_16,
+    build_forward_pool,
+    extract_completed_history_16,
     run_forward_calibration,
 )
 from research.run_benchmark import (
     ALL_WORLDS,
-    _generate_typed_world,
     evaluate_world_run,
+    generate_typed_world,
     run_benchmark,
 )
 from src.data.forensics_loader import to_earnings_reports
@@ -260,7 +260,7 @@ def test_run_benchmark_fast_end_to_end(tmp_path: Path) -> None:
                     assert 0.0 <= row["analytical_max_loss_dollars"] <= DEFAULT_MAX_RISK_CAP_DOLLARS
 
     # Pure 2x spread monotonicity (keeping crush=1.0 fixed): 2x spread hurts or equals baseline
-    bars, earns, chains = _generate_typed_world("world_a_full", n_quarters=8, seed=42)
+    bars, earns, chains = generate_typed_world("world_a_full", n_quarters=8, seed=42)
     base_eval = evaluate_world_run(
         bars, earns, chains, cv_mode="pit", include_ledger=False, execution_stress=None
     )
@@ -280,9 +280,9 @@ def test_run_benchmark_fast_end_to_end(tmp_path: Path) -> None:
 
 
 def test_forward_calibration_fast_end_to_end(tmp_path: Path) -> None:
-    hist_16, posterior = _extract_completed_history_16(seed=42, n_quarters=16)
+    hist_16, posterior = extract_completed_history_16(seed=42, n_quarters=16)
     assert len(hist_16) == 16
-    pool = _build_forward_pool(hist_16, posterior, pool_size=24)
+    pool = build_forward_pool(hist_16, posterior, pool_size=24)
     assert len(pool) == 24
     # Every Kelly decision in the pool was conditioned on exact frozen n_train_events == 16
     for st in pool:

@@ -22,31 +22,28 @@ if TYPE_CHECKING:
     )
 
 _EXPORTS: dict[str, tuple[str, str]] = {
-    "NIGPosterior": ("src.models.nig_peer", "NIGPosterior"),
-    "NIGPredictive": ("src.models.nig_peer", "NIGPredictive"),
-    "NIGPrior": ("src.models.nig_peer", "NIGPrior"),
-    "VolStretchEstimate": ("src.models.vol_stretch", "VolStretchEstimate"),
-    "build_event_context": ("src.models.ensemble", "build_event_context"),
-    "build_signal_forecast": ("src.models.ensemble", "build_signal_forecast"),
-    "compute_raw_peer_composite": ("src.models.nig_peer", "compute_raw_peer_composite"),
-    "compute_trailing_rv20": ("src.models.vol_stretch", "compute_trailing_rv20"),
-    "compute_vol_stretch": ("src.models.vol_stretch", "compute_vol_stretch"),
-    "fit_nig_posterior": ("src.models.nig_peer", "fit_nig_posterior"),
-    "predict_nig_mixture": ("src.models.nig_peer", "predict_nig_mixture"),
+    name: (mod, name)
+    for mod, names in (
+        (
+            "src.models.nig_peer",
+            (
+                "NIGPosterior", "NIGPredictive", "NIGPrior",
+                "compute_raw_peer_composite", "fit_nig_posterior", "predict_nig_mixture",
+            ),
+        ),
+        (
+            "src.models.vol_stretch",
+            ("VolStretchEstimate", "compute_trailing_rv20", "compute_vol_stretch"),
+        ),
+        ("src.models.ensemble", ("build_event_context", "build_signal_forecast")),
+    )
+    for name in names
 }
 
 __all__ = [
-    "NIGPosterior",
-    "NIGPredictive",
-    "NIGPrior",
-    "VolStretchEstimate",
-    "build_event_context",
-    "build_signal_forecast",
-    "compute_raw_peer_composite",
-    "compute_trailing_rv20",
-    "compute_vol_stretch",
-    "fit_nig_posterior",
-    "predict_nig_mixture",
+    "NIGPosterior", "NIGPredictive", "NIGPrior", "VolStretchEstimate",
+    "build_event_context", "build_signal_forecast", "compute_raw_peer_composite",
+    "compute_trailing_rv20", "compute_vol_stretch", "fit_nig_posterior", "predict_nig_mixture",
 ]
 
 

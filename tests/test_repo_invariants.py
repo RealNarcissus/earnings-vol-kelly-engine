@@ -19,7 +19,7 @@ from research.run_benchmark import (
     BEARISH_STRUCTURES,
     BULLISH_STRUCTURES,
     VOL_STRUCTURES,
-    _classify_regime,
+    classify_structure_regime,
 )
 from src.data.forensics_loader import (
     load_and_audit_market,
@@ -378,12 +378,12 @@ def test_benchmark_regime_partition_matches_canonical_structures() -> None:
     assert partition == canonical
 
     for s in BULLISH_STRUCTURES:
-        assert _classify_regime(s) == "bullish"
+        assert classify_structure_regime(s) == "bullish"
     for s in BEARISH_STRUCTURES:
-        assert _classify_regime(s) == "bearish"
+        assert classify_structure_regime(s) == "bearish"
     for s in VOL_STRUCTURES:
-        assert _classify_regime(s) == "neutral_vol"
-    assert _classify_regime("NO_TRADE") == "no_trade"
+        assert classify_structure_regime(s) == "neutral_vol"
+    assert classify_structure_regime("NO_TRADE") == "no_trade"
 
 
 def test_forensics_large_non_split_rally_zero_false_positives() -> None:

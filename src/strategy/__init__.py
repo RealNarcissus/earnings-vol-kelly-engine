@@ -26,43 +26,33 @@ if TYPE_CHECKING:
     )
 
 _EXPORTS: dict[str, tuple[str, str]] = {
-    "CANONICAL_STRUCTURES": ("src.strategy.kelly_optimizer", "CANONICAL_STRUCTURES"),
-    "ContinuousVolRamp": ("src.strategy.continuous_vol_ramp", "ContinuousVolRamp"),
-    "ContinuousVolRampConfig": ("src.strategy.continuous_vol_ramp", "ContinuousVolRampConfig"),
-    "KellyConfig": ("src.strategy.kelly_optimizer", "KellyConfig"),
-    "KellyStructureOptimizer": ("src.strategy.kelly_optimizer", "KellyStructureOptimizer"),
-    "StructureEvaluation": ("src.strategy.kelly_optimizer", "StructureEvaluation"),
-    "VolRegime": ("src.strategy.continuous_vol_ramp", "VolRegime"),
-    "build_long_otm_strangle": ("src.strategy.continuous_vol_ramp", "build_long_otm_strangle"),
-    "build_short_iron_condor": ("src.strategy.continuous_vol_ramp", "build_short_iron_condor"),
-    "compute_ramp_target_budget": (
-        "src.strategy.continuous_vol_ramp",
-        "compute_ramp_target_budget",
-    ),
-    "index_entry_chain_by_strike": (
-        "src.strategy.continuous_vol_ramp",
-        "index_entry_chain_by_strike",
-    ),
-    "quote_to_leg": ("src.strategy.continuous_vol_ramp", "quote_to_leg"),
-    "select_anchor_strike": ("src.strategy.continuous_vol_ramp", "select_anchor_strike"),
-    "select_directional_strike": ("src.strategy.continuous_vol_ramp", "select_directional_strike"),
+    name: (mod, name)
+    for mod, names in (
+        (
+            "src.strategy.continuous_vol_ramp",
+            (
+                "ContinuousVolRamp", "ContinuousVolRampConfig", "VolRegime",
+                "build_long_otm_strangle", "build_short_iron_condor",
+                "compute_ramp_target_budget", "index_entry_chain_by_strike",
+                "quote_to_leg", "select_anchor_strike", "select_directional_strike",
+            ),
+        ),
+        (
+            "src.strategy.kelly_optimizer",
+            (
+                "CANONICAL_STRUCTURES", "KellyConfig",
+                "KellyStructureOptimizer", "StructureEvaluation",
+            ),
+        ),
+    )
+    for name in names
 }
 
 __all__ = [
-    "CANONICAL_STRUCTURES",
-    "ContinuousVolRamp",
-    "ContinuousVolRampConfig",
-    "KellyConfig",
-    "KellyStructureOptimizer",
-    "StructureEvaluation",
-    "VolRegime",
-    "build_long_otm_strangle",
-    "build_short_iron_condor",
-    "compute_ramp_target_budget",
-    "index_entry_chain_by_strike",
-    "quote_to_leg",
-    "select_anchor_strike",
-    "select_directional_strike",
+    "CANONICAL_STRUCTURES", "ContinuousVolRamp", "ContinuousVolRampConfig", "KellyConfig",
+    "KellyStructureOptimizer", "StructureEvaluation", "VolRegime", "build_long_otm_strangle",
+    "build_short_iron_condor", "compute_ramp_target_budget", "index_entry_chain_by_strike",
+    "quote_to_leg", "select_anchor_strike", "select_directional_strike",
 ]
 
 

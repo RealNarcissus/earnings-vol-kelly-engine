@@ -3,15 +3,6 @@
 Zero imports from ``src.sim`` or ``research``. Default loading and all evaluation
 functions operate 100% offline from ``src/data/fixtures/public_semis.json``.
 Network calls occur ONLY when explicitly running ``--refresh`` via CLI.
-
-Dual-layer separation:
-- Layer A (``evaluate_public_semis_equity_readthrough``): Real equity close-to-close
-  earnings returns and real Yahoo Finance EPS consensus/actual surprises (no
-  fabricated revenue/guidance consensus).
-- Layer B (``build_public_semis_modeled_dataset``, ``evaluate_public_semis_options_overlay``):
-  Explicitly labeled ``modeled_bs_reconstructed_not_opra`` options overlay using
-  strictly point-in-time variance decomposition and Black-Scholes quotes with
-  2.5% proportional half-spreads.
 """
 
 from __future__ import annotations
@@ -25,7 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -34,11 +25,11 @@ from zoneinfo import ZoneInfo
 import numpy as np
 from scipy import stats
 
-from src.models.ensemble import build_event_context
+from src.models.ensemble import build_event_context, resolve_entry_date
 from src.models.nig_peer import NIGPrior, fit_nig_posterior, predict_nig_mixture
 from src.models.vol_stretch import compute_trailing_rv20
-from src.pricing.black_scholes import bs_price
-from src.risk import audit_structure_risk, compute_realized_pnl
+from src.pricing import bs_price, build_strike_grid
+from src.risk import realize_decision_pnl
 from src.schemas import (
     CVMode,
     DailyBar,
@@ -47,11 +38,9 @@ from src.schemas import (
     OptionQuote,
     OptionType,
     ReportSession,
-    TradeDecision,
     is_announcement_public,
 )
-from src.strategy.continuous_vol_ramp import ContinuousVolRamp
-from src.strategy.kelly_optimizer import KellyConfig, KellyStructureOptimizer
+from src.strategy.kelly_optimizer import make_canonical_strategies, summarize_trade_pnls
 
 NY_TZ = ZoneInfo("America/New_York")
 
@@ -104,23 +93,12 @@ class ModeledSemisDataset:
     skipped_events: tuple[tuple[str, str], ...]
 
 
-# ---------------------------------------------------------------------------
-# Reporting-wave bucketing & calendar utilities
-# ---------------------------------------------------------------------------
-
-
 def map_reporting_wave(ticker: str, report_date: date) -> str:
-    """Map ``(ticker, report_date)`` to a collision-free reporting wave ``YYYYQ#``.
-
-    Shifts ``AVGO`` by ``+10`` calendar days before bucketing so late-month
-    releases (e.g., ``2022-05-26`` -> ``2022Q3``, ``2023-08-31`` -> ``2023Q4``,
-    ``2019-12-12`` -> ``2020Q1``) never collide with the prior wave.
-    """
+    """Map ``(ticker, report_date)`` to a collision-free reporting wave ``YYYYQ#``."""
     eff_date = report_date + timedelta(days=10) if ticker == "AVGO" else report_date
     if eff_date.month == 12:
         return f"{eff_date.year + 1}Q1"
-    quarter = (eff_date.month % 12) // 3 + 1
-    return f"{eff_date.year}Q{quarter}"
+    return f"{eff_date.year}Q{(eff_date.month % 12) // 3 + 1}"
 
 
 def _parse_wave_key(wave: str) -> tuple[int, int]:
@@ -128,48 +106,19 @@ def _parse_wave_key(wave: str) -> tuple[int, int]:
     return int(year_str), int(q_str)
 
 
-def _is_wave_in_window(
-    wave: str,
-    start_wave: str = WAVE_WINDOW_START,
-    end_wave: str = WAVE_WINDOW_END,
-) -> bool:
-    return _parse_wave_key(start_wave) <= _parse_wave_key(wave) <= _parse_wave_key(end_wave)
-
-
-def _strike_step(spot: float) -> float:
-    if spot >= 200.0:
-        return 5.0
-    if spot >= 50.0:
-        return 2.5
-    if spot >= 20.0:
-        return 1.0
-    return 0.5
-
-
-def _nearest_friday_on_or_after(d: date) -> date:
-    return d + timedelta(days=(4 - d.weekday()) % 7)
-
-
-# ---------------------------------------------------------------------------
-# Yahoo Finance acquisition (--refresh CLI only)
-# ---------------------------------------------------------------------------
-
-
 def _build_yahoo_opener() -> tuple[urllib.request.OpenerDirector, str]:
-    jar = http.cookiejar.CookieJar()
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
+    )
     opener.addheaders = [
         ("User-Agent", _YAHOO_USER_AGENT),
         ("Accept", "application/json,text/plain,*/*"),
     ]
-
-    # Seed Yahoo consent/session cookies (fc.yahoo.com typically returns 404 with Set-Cookie).
     try:
         with opener.open("https://fc.yahoo.com", timeout=20):
             pass
     except urllib.error.HTTPError:
         pass
-
     with opener.open("https://query1.finance.yahoo.com/v1/test/getcrumb", timeout=20) as resp:
         crumb = resp.read().decode("utf-8").strip()
     if not crumb:
@@ -177,91 +126,75 @@ def _build_yahoo_opener() -> tuple[urllib.request.OpenerDirector, str]:
     return opener, crumb
 
 
-def _fetch_yahoo_daily_bars(
+def _yahoo_json(
     opener: urllib.request.OpenerDirector,
+    req_or_url: urllib.request.Request | str,
+    *,
+    section: str,
     ticker: str,
-) -> list[dict[str, Any]]:
-    url = _YAHOO_CHART_ENDPOINT.format(ticker=urllib.parse.quote(ticker))
-    with opener.open(url, timeout=30) as resp:
+) -> dict[str, Any]:
+    with opener.open(req_or_url, timeout=30) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
+    block = payload.get(section, {})
+    if block.get("error"):
+        raise RuntimeError(f"Yahoo {section} error for {ticker}: {block['error']}")
+    return cast(dict[str, Any], block)
 
-    chart = payload.get("chart", {})
-    if chart.get("error"):
-        raise RuntimeError(f"Yahoo chart error for {ticker}: {chart['error']}")
-    results = chart.get("result") or []
+
+def _fetch_yahoo_daily_bars(
+    opener: urllib.request.OpenerDirector, ticker: str
+) -> list[dict[str, Any]]:
+    chart = _yahoo_json(
+        opener,
+        _YAHOO_CHART_ENDPOINT.format(ticker=urllib.parse.quote(ticker)),
+        section="chart",
+        ticker=ticker,
+    )
+    results = cast(list[dict[str, Any]], chart.get("result") or [])
     if not results:
         raise RuntimeError(f"Empty Yahoo chart result for {ticker}")
 
     res0 = results[0]
-    timestamps = res0.get("timestamp") or []
-    quote = (res0.get("indicators", {}).get("quote") or [{}])[0]
-    opens = quote.get("open") or []
-    highs = quote.get("high") or []
-    lows = quote.get("low") or []
-    closes = quote.get("close") or []
-    volumes = quote.get("volume") or []
-
+    indicators = cast(dict[str, Any], res0.get("indicators", {}))
+    quote_list = cast(list[dict[str, Any]], indicators.get("quote") or [{}])
+    quote = quote_list[0]
+    series = [
+        res0.get("timestamp"),
+        *(quote.get(k) for k in ("open", "high", "low", "close", "volume")),
+    ]
     by_date: dict[date, dict[str, Any]] = {}
-    for ts, o_raw, h_raw, l_raw, c_raw, v_raw in zip(
-        timestamps, opens, highs, lows, closes, volumes, strict=True
+    for ts, o_r, h_r, l_r, c_r, v_r in zip(
+        *(cast(list[Any], s or []) for s in series), strict=True
     ):
-        if any(x is None for x in (ts, o_raw, h_raw, l_raw, c_raw, v_raw)):
+        if any(x is None for x in (ts, o_r, h_r, l_r, c_r, v_r)):
             continue
         trade_d = datetime.fromtimestamp(int(ts), tz=UTC).astimezone(NY_TZ).date()
         if not (DATE_WINDOW_START <= trade_d <= DATE_WINDOW_END):
             continue
-
-        o_val = float(o_raw)
-        h_val = float(h_raw)
-        l_val = float(l_raw)
-        c_val = float(c_raw)
-        v_val = int(v_raw)
-
-        if not all(math.isfinite(x) and x > 0.0 for x in (o_val, h_val, l_val, c_val)):
-            raise ValueError(f"Non-positive/non-finite OHLC for {ticker} on {trade_d}")
-        if v_val < 0:
-            raise ValueError(f"Negative volume for {ticker} on {trade_d}: {v_val}")
-
-        # Validate OHLC envelope (Yahoo occasionally has 1e-6 float jitter on adjusted quotes).
-        min_oc = min(o_val, c_val)
-        max_oc = max(o_val, c_val)
-        if l_val > min_oc + 1e-4 or max_oc > h_val + 1e-4:
-            raise ValueError(
-                f"Invalid OHLC envelope for {ticker} on {trade_d}: "
-                f"O={o_val}, H={h_val}, L={l_val}, C={c_val}"
-            )
-        l_clean = min(l_val, min_oc)
-        h_clean = max(h_val, max_oc)
-
+        o_v, h_v, l_v, c_v, v_v = float(o_r), float(h_r), float(l_r), float(c_r), int(v_r)
+        if not all(math.isfinite(x) and x > 0.0 for x in (o_v, h_v, l_v, c_v)) or v_v < 0:
+            raise ValueError(f"Invalid OHLCV for {ticker} on {trade_d}")
+        min_oc, max_oc = min(o_v, c_v), max(o_v, c_v)
+        if l_v > min_oc + 1e-4 or max_oc > h_v + 1e-4:
+            raise ValueError(f"Invalid OHLC envelope for {ticker} on {trade_d}")
         by_date[trade_d] = {
-            "trade_date": trade_d.isoformat(),
-            "open": round(o_val, 6),
-            "high": round(h_clean, 6),
-            "low": round(l_clean, 6),
-            "close": round(c_val, 6),
-            "volume": v_val,
+            "trade_date": trade_d.isoformat(), "open": round(o_v, 6),
+            "high": round(max(h_v, max_oc), 6), "low": round(min(l_v, min_oc), 6),
+            "close": round(c_v, 6), "volume": v_v,
         }
-
     return [by_date[d] for d in sorted(by_date)]
 
 
 def _fetch_yahoo_earnings(
-    opener: urllib.request.OpenerDirector,
-    crumb: str,
-    ticker: str,
+    opener: urllib.request.OpenerDirector, crumb: str, ticker: str
 ) -> tuple[list[dict[str, Any]], int]:
     url = f"{_YAHOO_EARNINGS_ENDPOINT}?crumb={urllib.parse.quote(crumb)}&lang=en-US&region=US"
     body = json.dumps(
         {
             "entityIdType": "earnings",
             "includeFields": [
-                "ticker",
-                "companyshortname",
-                "startdatetime",
-                "startdatetimetype",
-                "epsestimate",
-                "epsactual",
-                "epssurprisepct",
+                "ticker", "companyshortname", "startdatetime",
+                "startdatetimetype", "epsestimate", "epsactual", "epssurprisepct",
             ],
             "offset": 0,
             "query": {
@@ -273,113 +206,79 @@ def _fetch_yahoo_earnings(
             "sortType": "DESC",
         }
     ).encode("utf-8")
-
     req = urllib.request.Request(
-        url,
-        data=body,
-        headers={"Content-Type": "application/json"},
-        method="POST",
+        url, data=body, headers={"Content-Type": "application/json"}, method="POST"
     )
-    with opener.open(req, timeout=30) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
-
-    finance = payload.get("finance", {})
-    if finance.get("error"):
-        raise RuntimeError(f"Yahoo visualization error for {ticker}: {finance['error']}")
-
-    docs = finance.get("result", [{}])[0].get("documents", [])
+    docs = _yahoo_json(opener, req, section="finance", ticker=ticker).get("result", [{}])[0].get(
+        "documents", []
+    )
     if not docs:
         raise RuntimeError(f"No earnings documents returned for {ticker}")
 
-    doc0 = docs[0]
-    columns = [col["id"] for col in doc0.get("columns", [])]
-    rows = doc0.get("rows", [])
-
+    columns = [col["id"] for col in docs[0].get("columns", [])]
     records: list[dict[str, Any]] = []
-    dropped_missing_eps = 0
+    dropped = 0
+    w_start, w_end = _parse_wave_key(WAVE_WINDOW_START), _parse_wave_key(WAVE_WINDOW_END)
 
-    for row in rows:
+    for row in docs[0].get("rows", []):
         item = dict(zip(columns, row, strict=True))
-        eps_est = item.get("epsestimate")
-        eps_act = item.get("epsactual")
-        start_dt_raw = item.get("startdatetime")
-        if eps_est is None or eps_act is None or start_dt_raw is None:
-            dropped_missing_eps += 1
+        eps_est, eps_act, dt_raw = (
+            item.get("epsestimate"),
+            item.get("epsactual"),
+            item.get("startdatetime"),
+        )
+        if eps_est is None or eps_act is None or dt_raw is None:
+            dropped += 1
             continue
-
-        eps_est_f = float(eps_est)
-        eps_act_f = float(eps_act)
+        eps_est_f, eps_act_f = float(eps_est), float(eps_act)
         if not (math.isfinite(eps_est_f) and math.isfinite(eps_act_f)):
-            dropped_missing_eps += 1
+            dropped += 1
             continue
-
-        dt_utc = datetime.fromisoformat(str(start_dt_raw).replace("Z", "+00:00"))
-        dt_ny = dt_utc.astimezone(NY_TZ)
+        dt_ny = datetime.fromisoformat(str(dt_raw).replace("Z", "+00:00")).astimezone(NY_TZ)
         rep_date = dt_ny.date()
-        session: ReportSession = "BMO" if dt_ny.hour < 12 else "AMC"
         wave = map_reporting_wave(ticker, rep_date)
-
-        if not _is_wave_in_window(wave):
+        if not (w_start <= _parse_wave_key(wave) <= w_end):
             continue
-
-        role = "peer_primary" if ticker in PEER_LEADER_TICKERS else "target"
         records.append(
             {
-                "event_id": f"{ticker}_{wave}",
-                "ticker": ticker,
-                "role": role,
-                "fiscal_quarter": wave,
-                "report_date": rep_date.isoformat(),
-                "session": session,
-                "startdatetime_utc": str(start_dt_raw),
-                "startdatetime_et": dt_ny.isoformat(),
+                "event_id": f"{ticker}_{wave}", "ticker": ticker,
+                "role": "peer_primary" if ticker in PEER_LEADER_TICKERS else "target",
+                "fiscal_quarter": wave, "report_date": rep_date.isoformat(),
+                "session": "BMO" if dt_ny.hour < 12 else "AMC",
+                "startdatetime_utc": str(dt_raw), "startdatetime_et": dt_ny.isoformat(),
                 "eps_estimate_per_share": round(eps_est_f, 6),
                 "eps_actual_per_share": round(eps_act_f, 6),
             }
         )
-
     records.sort(key=lambda r: (_parse_wave_key(r["fiscal_quarter"]), r["report_date"]))
-    return records, dropped_missing_eps
+    return records, dropped
 
 
 def refresh_public_semis_fixture(out_path: Path = DEFAULT_FIXTURE_PATH) -> dict[str, Any]:
     """Fetch public semiconductors data from Yahoo Finance and freeze to JSON."""
     opener, crumb = _build_yahoo_opener()
-
     daily_bars_out: dict[str, list[dict[str, Any]]] = {}
     earnings_out: list[dict[str, Any]] = []
     dropped_by_ticker: dict[str, int] = {}
 
     for ticker in PUBLIC_SEMIS_TICKERS:
-        bars = _fetch_yahoo_daily_bars(opener, ticker)
-        daily_bars_out[ticker] = bars
+        daily_bars_out[ticker] = _fetch_yahoo_daily_bars(opener, ticker)
         earns, dropped = _fetch_yahoo_earnings(opener, crumb, ticker)
         dropped_by_ticker[ticker] = dropped
         earnings_out.extend(earns)
 
-    # Assert strict (ticker, fiscal_quarter) uniqueness across all 4 tickers.
     seen_keys: set[tuple[str, str]] = set()
+    bar_dates = {t: {row["trade_date"] for row in rows} for t, rows in daily_bars_out.items()}
     for rec in earnings_out:
         key = (str(rec["ticker"]), str(rec["fiscal_quarter"]))
         if key in seen_keys:
             raise ValueError(f"Duplicate (ticker, fiscal_quarter) collision detected: {key}")
         seen_keys.add(key)
-
-    # Verify every target (NVDA, AMD) report_date exists in its daily_bars trading calendar.
-    bar_dates_by_ticker = {
-        t: {row["trade_date"] for row in rows} for t, rows in daily_bars_out.items()
-    }
-    for rec in earnings_out:
-        t = str(rec["ticker"])
-        if t in TARGET_TICKERS and rec["report_date"] not in bar_dates_by_ticker[t]:
-            raise ValueError(
-                f"Target {t} report_date {rec['report_date']} ({rec['fiscal_quarter']}) "
-                f"not found in daily_bars trading calendar"
-            )
+        if key[0] in TARGET_TICKERS and rec["report_date"] not in bar_dates[key[0]]:
+            raise ValueError(f"Target {key[0]} report_date {rec['report_date']} missing from bars")
 
     earnings_out.sort(key=lambda r: (_parse_wave_key(r["fiscal_quarter"]), r["ticker"]))
-
-    fixture_payload: dict[str, Any] = {
+    payload: dict[str, Any] = {
         "metadata": {
             "source": "Yahoo Finance public endpoints (chart v8 + visualization v1 earnings)",
             "chart_endpoint": _YAHOO_CHART_ENDPOINT,
@@ -402,106 +301,56 @@ def refresh_public_semis_fixture(out_path: Path = DEFAULT_FIXTURE_PATH) -> dict[
         "daily_bars": daily_bars_out,
         "earnings": earnings_out,
     }
-
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(fixture_payload, indent=2) + "\n", encoding="utf-8")
-    return fixture_payload
-
-
-# ---------------------------------------------------------------------------
-# Offline fixture loading
-# ---------------------------------------------------------------------------
+    out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return payload
 
 
 def load_public_semis_fixture(fixture_path: Path = DEFAULT_FIXTURE_PATH) -> PublicSemisFixture:
     """Load the frozen offline public semiconductors fixture (zero network calls)."""
     raw = json.loads(fixture_path.read_text(encoding="utf-8"))
-    metadata = dict(raw["metadata"])
-
-    daily_bars_by_ticker: dict[str, tuple[DailyBar, ...]] = {}
-    for ticker, rows in raw["daily_bars"].items():
-        bars = tuple(
+    daily_bars_by_ticker = {
+        str(t): tuple(
             DailyBar(
-                ticker=str(ticker),
-                trade_date=date.fromisoformat(row["trade_date"]),
-                open_per_share=float(row["open"]),
-                high_per_share=float(row["high"]),
-                low_per_share=float(row["low"]),
-                close_per_share=float(row["close"]),
-                volume_shares=int(row["volume"]),
-                iv30_decimal=None,
+                str(t), date.fromisoformat(row["trade_date"]), float(row["open"]),
+                float(row["high"]), float(row["low"]), float(row["close"]), int(row["volume"]),
             )
             for row in rows
         )
-        daily_bars_by_ticker[str(ticker)] = bars
+        for t, rows in raw["daily_bars"].items()
+    }
 
     seen_keys: set[tuple[str, str]] = set()
     earnings_list: list[EarningsReport] = []
     for row in raw["earnings"]:
-        t = str(row["ticker"])
-        fq = str(row["fiscal_quarter"])
-        if (t, fq) in seen_keys:
-            raise ValueError(f"Duplicate (ticker, fiscal_quarter) in fixture: {(t, fq)}")
-        seen_keys.add((t, fq))
+        key = (str(row["ticker"]), str(row["fiscal_quarter"]))
+        if key in seen_keys:
+            raise ValueError(f"Duplicate (ticker, fiscal_quarter) in fixture: {key}")
+        seen_keys.add(key)
         earnings_list.append(
             EarningsReport(
-                event_id=str(row["event_id"]),
-                ticker=t,
-                role=cast(Any, str(row["role"])),
-                fiscal_quarter=fq,
-                report_date=date.fromisoformat(row["report_date"]),
-                session=cast(ReportSession, str(row["session"])),
-                eps_estimate_per_share=float(row["eps_estimate_per_share"]),
-                eps_actual_per_share=float(row["eps_actual_per_share"]),
-                revenue_estimate_millions=None,
-                revenue_actual_millions=None,
-                guidance_estimate_millions=None,
-                guidance_actual_millions=None,
+                str(row["event_id"]), key[0], cast(Any, str(row["role"])), key[1],
+                date.fromisoformat(row["report_date"]), cast(ReportSession, str(row["session"])),
+                float(row["eps_estimate_per_share"]), float(row["eps_actual_per_share"]),
             )
         )
-
-    return PublicSemisFixture(
-        metadata=metadata,
-        daily_bars_by_ticker=daily_bars_by_ticker,
-        earnings=tuple(earnings_list),
-    )
-
-
-# ---------------------------------------------------------------------------
-# Event calendar resolution helpers
-# ---------------------------------------------------------------------------
+    return PublicSemisFixture(dict(raw["metadata"]), daily_bars_by_ticker, tuple(earnings_list))
 
 
 def _resolve_target_entry_exit_dates(
-    report: EarningsReport,
-    sorted_dates: list[date],
-    bars_by_date: dict[date, DailyBar],
+    report: EarningsReport, sorted_dates: list[date], bars_by_date: dict[date, DailyBar]
 ) -> tuple[date, date]:
-    if report.session == "AMC":
-        if report.report_date not in bars_by_date:
-            raise ValueError(
-                f"AMC report {report.event_id!r} missing daily bar on {report.report_date}"
-            )
-        entry_date = report.report_date
-        idx = bisect.bisect_right(sorted_dates, entry_date)
-        if idx >= len(sorted_dates):
-            raise ValueError(
-                f"AMC report {report.event_id!r} has no trading day after {entry_date}"
-            )
-        exit_date = sorted_dates[idx]
-        return entry_date, exit_date
-
-    # BMO: entry is previous trading day, exit is report_date
     if report.report_date not in bars_by_date:
         raise ValueError(
-            f"BMO report {report.event_id!r} missing daily bar on {report.report_date}"
+            f"{report.session} report {report.event_id!r} missing daily bar on {report.report_date}"
         )
-    idx_prev = bisect.bisect_left(sorted_dates, report.report_date) - 1
-    if idx_prev < 0:
-        raise ValueError(
-            f"BMO report {report.event_id!r} has no trading day before {report.report_date}"
-        )
-    return sorted_dates[idx_prev], report.report_date
+    entry_date = resolve_entry_date(report, sorted_dates, bars_by_date)
+    if report.session == "BMO":
+        return entry_date, report.report_date
+    idx = bisect.bisect_right(sorted_dates, entry_date)
+    if idx >= len(sorted_dates):
+        raise ValueError(f"AMC report {report.event_id!r} has no trading day after {entry_date}")
+    return entry_date, sorted_dates[idx]
 
 
 def _build_target_history_records(
@@ -509,34 +358,17 @@ def _build_target_history_records(
     target_ticker: str,
     peer_tickers: Sequence[str] = PEER_LEADER_TICKERS,
 ) -> tuple[list[tuple[EarningsReport, HistoricalEventRecord]], dict[date, DailyBar], list[date]]:
-    bars = fixture.daily_bars_by_ticker[target_ticker]
-    bars_by_date = {b.trade_date: b for b in bars}
-    sorted_dates = sorted(bars_by_date)
-    peer_set = set(peer_tickers)
-
+    bars_by_date = {b.trade_date: b for b in fixture.daily_bars_by_ticker[target_ticker]}
+    sorted_dates, peer_set = sorted(bars_by_date), set(peer_tickers)
     target_reports = sorted(
         (r for r in fixture.earnings if r.ticker == target_ticker),
         key=lambda r: (r.report_date, r.event_id),
     )
     peer_pool = [
-        EarningsReport(
-            event_id=r.event_id,
-            ticker=r.ticker,
-            role="peer_primary",
-            fiscal_quarter=r.fiscal_quarter,
-            report_date=r.report_date,
-            session=r.session,
-            eps_estimate_per_share=r.eps_estimate_per_share,
-            eps_actual_per_share=r.eps_actual_per_share,
-            revenue_estimate_millions=None,
-            revenue_actual_millions=None,
-            guidance_estimate_millions=None,
-            guidance_actual_millions=None,
-        )
+        replace(r, role="peer_primary")
         for r in fixture.earnings
         if r.ticker in peer_set and r.ticker != target_ticker
     ]
-
     paired: list[tuple[EarningsReport, HistoricalEventRecord]] = []
     for rep in target_reports:
         entry_d, exit_d = _resolve_target_entry_exit_dates(rep, sorted_dates, bars_by_date)
@@ -546,52 +378,26 @@ def _build_target_history_records(
             if p.fiscal_quarter == rep.fiscal_quarter
             and is_announcement_public(p.report_date, p.session, entry_d)
         )
-        hist = HistoricalEventRecord(
-            event_id=rep.event_id,
-            ticker=target_ticker,
-            fiscal_quarter=rep.fiscal_quarter,
-            entry_date=entry_d,
-            exit_date=exit_d,
-            entry_spot_per_share=bars_by_date[entry_d].close_per_share,
-            exit_spot_per_share=bars_by_date[exit_d].close_per_share,
-            peer_reports=causal_peers,
-            entry_implied_move_decimal=None,
+        paired.append(
+            (
+                rep,
+                HistoricalEventRecord(
+                    rep.event_id, target_ticker, rep.fiscal_quarter, entry_d, exit_d,
+                    bars_by_date[entry_d].close_per_share, bars_by_date[exit_d].close_per_share,
+                    causal_peers,
+                ),
+            )
         )
-        paired.append((rep, hist))
-
     return paired, bars_by_date, sorted_dates
 
 
-# ---------------------------------------------------------------------------
-# Layer A: Real Equity Peer Read-Through
-# ---------------------------------------------------------------------------
-
-
-def _safe_pearson(x: np.ndarray, y: np.ndarray) -> float:
-    if x.size < 2 or float(np.std(x)) <= 1e-12 or float(np.std(y)) <= 1e-12:
-        return 0.0
-    val = float(np.corrcoef(x, y)[0, 1])
-    return val if math.isfinite(val) else 0.0
-
-
-def _safe_spearman(x: np.ndarray, y: np.ndarray) -> float:
-    if x.size < 2 or float(np.std(x)) <= 1e-12 or float(np.std(y)) <= 1e-12:
-        return 0.0
-    res = stats.spearmanr(x, y)
-    val = float(res.statistic)  # type: ignore[union-attr]
-    return val if math.isfinite(val) else 0.0
-
-
 def _score_equity_readthrough_records(
-    records: Sequence[HistoricalEventRecord],
-    *,
-    cv_mode: CVMode,
-    prior: NIGPrior,
+    records: Sequence[HistoricalEventRecord], *, cv_mode: CVMode, prior: NIGPrior
 ) -> tuple[list[dict[str, Any]], float, float, float, float, int]:
     rows: list[dict[str, Any]] = []
-    scored_preds: list[float] = []
-    scored_rets: list[float] = []
-    hit_flags: list[float] = []
+    preds: list[float] = []
+    rets: list[float] = []
+    hits: list[float] = []
     signed_rets: list[float] = []
 
     for rec in records:
@@ -602,101 +408,70 @@ def _score_equity_readthrough_records(
         else:
             train = list(records)
 
-        posterior = fit_nig_posterior(train, prior=prior)
-        pred = predict_nig_mixture(posterior, rec.peer_reports, p_null=0.0)
-        realized_r = rec.realized_log_return
-        has_causal_peer = len(rec.peer_reports) > 0
-        is_scored = len(train) >= 1 and has_causal_peer
-
+        pred = predict_nig_mixture(
+            fit_nig_posterior(train, prior=prior), rec.peer_reports, p_null=0.0
+        )
+        r_val = rec.realized_log_return
+        is_scored = len(train) >= 1 and len(rec.peer_reports) > 0
         if is_scored:
-            scored_preds.append(pred.nig_mean)
-            scored_rets.append(realized_r)
+            preds.append(pred.nig_mean)
+            rets.append(r_val)
             if pred.nig_mean != 0.0:
-                sign_pred = 1.0 if pred.nig_mean > 0.0 else -1.0
-                signed_rets.append(sign_pred * realized_r)
-                if realized_r != 0.0:
-                    hit_flags.append(1.0 if (pred.nig_mean * realized_r) > 0.0 else 0.0)
+                signed_rets.append((1.0 if pred.nig_mean > 0.0 else -1.0) * r_val)
+                if r_val != 0.0:
+                    hits.append(1.0 if (pred.nig_mean * r_val) > 0.0 else 0.0)
             else:
                 signed_rets.append(0.0)
 
         rows.append(
             {
-                "event_id": rec.event_id,
-                "fiscal_quarter": rec.fiscal_quarter,
-                "entry_date": rec.entry_date.isoformat(),
-                "exit_date": rec.exit_date.isoformat(),
-                "n_train": len(train),
-                "causal_peers": [p.ticker for p in rec.peer_reports],
-                "peer_signal_x": round(pred.peer_signal_x, 6),
-                "nig_mean": round(pred.nig_mean, 6),
-                "realized_log_return": round(realized_r, 6),
-                "scored": is_scored,
+                "event_id": rec.event_id, "fiscal_quarter": rec.fiscal_quarter,
+                "entry_date": rec.entry_date.isoformat(), "exit_date": rec.exit_date.isoformat(),
+                "n_train": len(train), "causal_peers": [p.ticker for p in rec.peer_reports],
+                "peer_signal_x": round(pred.peer_signal_x, 6), "nig_mean": round(pred.nig_mean, 6),
+                "realized_log_return": round(r_val, 6), "scored": is_scored,
             }
         )
 
-    pred_arr = np.asarray(scored_preds, dtype=np.float64)
-    ret_arr = np.asarray(scored_rets, dtype=np.float64)
-    pearson_ic = _safe_pearson(pred_arr, ret_arr)
-    spearman_ic = _safe_spearman(pred_arr, ret_arr)
-    hit_rate = float(np.mean(hit_flags)) if hit_flags else 0.0
-    mean_signed_return = float(np.mean(signed_rets)) if signed_rets else 0.0
-    return rows, pearson_ic, spearman_ic, hit_rate, mean_signed_return, len(scored_preds)
+    x_arr, y_arr = np.asarray(preds, dtype=np.float64), np.asarray(rets, dtype=np.float64)
+    if x_arr.size >= 2 and float(np.std(x_arr)) > 1e-12 and float(np.std(y_arr)) > 1e-12:
+        p_raw = float(np.corrcoef(x_arr, y_arr)[0, 1])
+        s_raw = float(stats.spearmanr(x_arr, y_arr).statistic)  # type: ignore[union-attr]
+        pearson_ic = p_raw if math.isfinite(p_raw) else 0.0
+        spearman_ic = s_raw if math.isfinite(s_raw) else 0.0
+    else:
+        pearson_ic = spearman_ic = 0.0
+
+    return (
+        rows, pearson_ic, spearman_ic,
+        float(np.mean(hits)) if hits else 0.0,
+        float(np.mean(signed_rets)) if signed_rets else 0.0,
+        len(preds),
+    )
 
 
 def _permute_peer_payloads(
-    records: Sequence[HistoricalEventRecord],
-    rng: np.random.Generator,
+    records: Sequence[HistoricalEventRecord], rng: np.random.Generator
 ) -> list[HistoricalEventRecord]:
-    """Permute peer EPS payloads across quarters while preserving PIT timing."""
     by_ticker: dict[str, list[tuple[float, float]]] = {}
     for rec in records:
         for p in rec.peer_reports:
             by_ticker.setdefault(p.ticker, []).append(
                 (p.eps_estimate_per_share, p.eps_actual_per_share)
             )
-
-    perm_queues: dict[str, list[tuple[float, float]]] = {}
-    for ticker, payloads in by_ticker.items():
-        order = rng.permutation(len(payloads))
-        perm_queues[ticker] = [payloads[int(i)] for i in order]
-
-    cursors: dict[str, int] = {t: 0 for t in perm_queues}
+    perm_queues = {
+        t: [vals[int(i)] for i in rng.permutation(len(vals))] for t, vals in by_ticker.items()
+    }
+    cursors = {t: 0 for t in perm_queues}
     out: list[HistoricalEventRecord] = []
     for rec in records:
         new_peers: list[EarningsReport] = []
         for p in rec.peer_reports:
             idx = cursors[p.ticker]
             cursors[p.ticker] = idx + 1
-            eps_est, eps_act = perm_queues[p.ticker][idx]
-            new_peers.append(
-                EarningsReport(
-                    event_id=p.event_id,
-                    ticker=p.ticker,
-                    role=p.role,
-                    fiscal_quarter=p.fiscal_quarter,
-                    report_date=p.report_date,
-                    session=p.session,
-                    eps_estimate_per_share=eps_est,
-                    eps_actual_per_share=eps_act,
-                    revenue_estimate_millions=None,
-                    revenue_actual_millions=None,
-                    guidance_estimate_millions=None,
-                    guidance_actual_millions=None,
-                )
-            )
-        out.append(
-            HistoricalEventRecord(
-                event_id=rec.event_id,
-                ticker=rec.ticker,
-                fiscal_quarter=rec.fiscal_quarter,
-                entry_date=rec.entry_date,
-                exit_date=rec.exit_date,
-                entry_spot_per_share=rec.entry_spot_per_share,
-                exit_spot_per_share=rec.exit_spot_per_share,
-                peer_reports=tuple(new_peers),
-                entry_implied_move_decimal=rec.entry_implied_move_decimal,
-            )
-        )
+            ee, ea = perm_queues[p.ticker][idx]
+            new_peers.append(replace(p, eps_estimate_per_share=ee, eps_actual_per_share=ea))
+        out.append(replace(rec, peer_reports=tuple(new_peers)))
     return out
 
 
@@ -724,18 +499,15 @@ def evaluate_public_semis_equity_readthrough(
                 _score_equity_readthrough_records(records, cv_mode=mode, prior=prior)
             )
             rng = np.random.default_rng(seed + t_idx * 100 + m_idx * 10)
-            placebo_ics: list[float] = []
-            for _ in range(n_shuffles):
-                perm_records = _permute_peer_payloads(records, rng)
-                _, p_ic, _, _, _, _ = _score_equity_readthrough_records(
-                    perm_records, cv_mode=mode, prior=prior
-                )
-                placebo_ics.append(p_ic)
-
-            placebo_arr = np.asarray(placebo_ics, dtype=np.float64)
-            exceed = int(np.sum(placebo_arr >= obs_ic))
-            p_value = (1.0 + float(exceed)) / float(n_shuffles + 1)
-
+            placebo_arr = np.asarray(
+                [
+                    _score_equity_readthrough_records(
+                        _permute_peer_payloads(records, rng), cv_mode=mode, prior=prior
+                    )[1]
+                    for _ in range(n_shuffles)
+                ],
+                dtype=np.float64,
+            )
             target_res[mode] = {
                 "n_events": len(records),
                 "n_scored": n_scored,
@@ -746,10 +518,11 @@ def evaluate_public_semis_equity_readthrough(
                 "placebo_n_shuffles": n_shuffles,
                 "placebo_ic_mean": round(float(np.mean(placebo_arr)), 6) if n_shuffles > 0 else 0.0,
                 "placebo_ic_std": round(float(np.std(placebo_arr)), 6) if n_shuffles > 0 else 0.0,
-                "placebo_p_value": round(p_value, 6),
+                "placebo_p_value": round(
+                    (1.0 + float(np.sum(placebo_arr >= obs_ic))) / float(n_shuffles + 1), 6
+                ),
                 "events": rows,
             }
-
         results_by_target[target] = target_res
 
     return {
@@ -760,11 +533,6 @@ def evaluate_public_semis_equity_readthrough(
         "guidance_available": False,
         "targets": results_by_target,
     }
-
-
-# ---------------------------------------------------------------------------
-# Layer B: Explicitly Labeled BS-Reconstructed Options Overlay
-# ---------------------------------------------------------------------------
 
 
 def _build_modeled_chain(
@@ -780,40 +548,28 @@ def _build_modeled_chain(
 ) -> list[OptionQuote]:
     dte = (expiration_date - quote_date).days
     t_years = dte / 365.0
+    opts: tuple[OptionType, OptionType] = ("call", "put")
     quotes: list[OptionQuote] = []
+    s_arr = np.asarray(strikes, dtype=np.float64)
+    mids = (
+        {ot: bs_price(spot, s_arr, t_years, rate, iv_flat, ot) for ot in opts} if strikes else {}
+    )
 
-    for strike in strikes:
-        for opt_type in ("call", "put"):
-            opt_typed: OptionType = opt_type
+    for idx, strike in enumerate(strikes):
+        for opt_type in opts:
+            mid = float(mids[opt_type][idx])
             if dte == 0:
-                intrinsic = (
-                    max(spot - strike, 0.0) if opt_typed == "call" else max(strike - spot, 0.0)
-                )
-                bid = round(intrinsic, 4)
-                ask = bid
+                bid = ask = round(mid, 4)
                 iv_val = 0.0
             else:
-                mid = float(bs_price(spot, strike, t_years, rate, iv_flat, opt_typed))
-                half_spread = max(_MODELED_MIN_ASK_DOLLARS, _MODELED_REL_HALF_SPREAD * mid)
-                bid = max(0.0, round(mid - half_spread, 4))
-                ask = max(_MODELED_MIN_ASK_DOLLARS, bid, round(mid + half_spread, 4))
+                hs = max(_MODELED_MIN_ASK_DOLLARS, _MODELED_REL_HALF_SPREAD * mid)
+                bid = max(0.0, round(mid - hs, 4))
+                ask = max(_MODELED_MIN_ASK_DOLLARS, bid, round(mid + hs, 4))
                 iv_val = round(iv_flat, 6)
-
             quotes.append(
                 OptionQuote(
-                    ticker=ticker,
-                    quote_date=quote_date,
-                    expiration_date=expiration_date,
-                    snapshot=snapshot,
-                    option_type=opt_typed,
-                    strike_per_share=float(strike),
-                    bid_per_share=float(bid),
-                    ask_per_share=float(ask),
-                    iv_decimal=float(iv_val),
-                    underlying_spot_per_share=float(spot),
-                    dte_calendar=dte,
-                    volume_contracts=100,
-                    open_interest_contracts=500,
+                    ticker, quote_date, expiration_date, snapshot, opt_type, float(strike),
+                    float(bid), float(ask), float(iv_val), float(spot), dte, 100, 500,
                 )
             )
     return quotes
@@ -835,165 +591,75 @@ def build_public_semis_modeled_dataset(
     paired, bars_by_date, sorted_dates = _build_target_history_records(
         fx, target_ticker, peer_tickers=peer_tickers
     )
-
-    iv30_by_entry_date: dict[date, float] = {}
+    iv30_by_entry: dict[date, float] = {}
     all_chains: list[OptionQuote] = []
-    valid_event_ids: list[str] = []
-    skipped_events: list[tuple[str, str]] = []
+    valid_ids: list[str] = []
+    skipped: list[tuple[str, str]] = []
     prior_completed: list[HistoricalEventRecord] = []
-
     date_to_idx = {d: i for i, d in enumerate(sorted_dates)}
     raw_target_bars = [bars_by_date[d] for d in sorted_dates]
 
-    for _rep, hist in paired:
-        entry_idx = date_to_idx[hist.entry_date]
-        history_up_to_entry = raw_target_bars[: entry_idx + 1]
-        daily_rv, _ = compute_trailing_rv20(history_up_to_entry, window=20)
+    for _, hist in paired:
+        daily_rv, _ = compute_trailing_rv20(
+            raw_target_bars[: date_to_idx[hist.entry_date] + 1], window=20
+        )
         if daily_rv is None or daily_rv <= 0.0:
-            skipped_events.append((hist.event_id, "insufficient_trailing_rv20"))
+            skipped.append((hist.event_id, "insufficient_trailing_rv20"))
             prior_completed.append(hist)
             continue
 
-        # Strictly causal prior target events whose exit_date <= entry_date.
         causal_prior = [p for p in prior_completed if p.exit_date <= hist.entry_date]
-        sum_r2 = sum(p.realized_log_return ** 2 for p in causal_prior)
-        n_prior = len(causal_prior)
-
         sigma_diff_pit = vrp_multiplier * daily_rv * math.sqrt(252.0)
         sigma_event_pit = vrp_multiplier * math.sqrt(
-            (_PRIOR_EVENT_VOL_NU0 * (_PRIOR_EVENT_VOL_S0**2) + sum_r2)
-            / (_PRIOR_EVENT_VOL_NU0 + float(n_prior))
+            (
+                _PRIOR_EVENT_VOL_NU0 * (_PRIOR_EVENT_VOL_S0**2)
+                + sum(p.realized_log_return**2 for p in causal_prior)
+            )
+            / (_PRIOR_EVENT_VOL_NU0 + float(len(causal_prior)))
         )
 
-        expiration_date = _nearest_friday_on_or_after(hist.exit_date)
-        dte_entry = (expiration_date - hist.entry_date).days
+        exp_date = hist.exit_date + timedelta(days=(4 - hist.exit_date.weekday()) % 7)
+        dte_entry = (exp_date - hist.entry_date).days
         if dte_entry <= 0:
-            skipped_events.append((hist.event_id, "non_positive_dte_entry"))
+            skipped.append((hist.event_id, "non_positive_dte_entry"))
             prior_completed.append(hist)
             continue
 
-        t_w = dte_entry / 365.0
-        t_30 = 30.0 / 365.0
+        t_w, t_30 = dte_entry / 365.0, 30.0 / 365.0
         iv_w_entry = math.sqrt((sigma_event_pit**2 + (sigma_diff_pit**2) * t_w) / t_w)
-        entry_iv30 = math.sqrt((sigma_event_pit**2 + (sigma_diff_pit**2) * t_30) / t_30)
-        iv30_by_entry_date[hist.entry_date] = entry_iv30
-
-        step = _strike_step(hist.entry_spot_per_share)
-        k_atm = round(hist.entry_spot_per_share / step) * step
-        strikes = [
-            round(k_atm + i * step, 4) for i in range(-9, 10) if (k_atm + i * step) > 0.0
-        ]
-
-        entry_quotes = _build_modeled_chain(
-            ticker=target_ticker,
-            quote_date=hist.entry_date,
-            expiration_date=expiration_date,
-            snapshot="entry",
-            spot=hist.entry_spot_per_share,
-            iv_flat=iv_w_entry,
-            strikes=strikes,
-            rate=risk_free_rate_decimal,
+        iv30_by_entry[hist.entry_date] = math.sqrt(
+            (sigma_event_pit**2 + (sigma_diff_pit**2) * t_30) / t_30
         )
-        exit_quotes = _build_modeled_chain(
-            ticker=target_ticker,
-            quote_date=hist.exit_date,
-            expiration_date=expiration_date,
-            snapshot="exit",
-            spot=hist.exit_spot_per_share,
-            iv_flat=sigma_diff_pit,
-            strikes=strikes,
-            rate=risk_free_rate_decimal,
-        )
-        all_chains.extend(entry_quotes)
-        all_chains.extend(exit_quotes)
-        valid_event_ids.append(hist.event_id)
+
+        strikes = build_strike_grid(hist.entry_spot_per_share)
+        for snap, qd, sp, iv in (
+            ("entry", hist.entry_date, hist.entry_spot_per_share, iv_w_entry),
+            ("exit", hist.exit_date, hist.exit_spot_per_share, sigma_diff_pit),
+        ):
+            all_chains.extend(
+                _build_modeled_chain(
+                    ticker=target_ticker, quote_date=qd, expiration_date=exp_date,
+                    snapshot=cast(Literal["entry", "exit"], snap), spot=sp, iv_flat=iv,
+                    strikes=strikes, rate=risk_free_rate_decimal,
+                )
+            )
+        valid_ids.append(hist.event_id)
         prior_completed.append(hist)
 
-    # Populate valid iv30_decimal on target entry dates so build_event_context holds cleanly.
-    updated_bars = tuple(
-        DailyBar(
-            ticker=b.ticker,
-            trade_date=b.trade_date,
-            open_per_share=b.open_per_share,
-            high_per_share=b.high_per_share,
-            low_per_share=b.low_per_share,
-            close_per_share=b.close_per_share,
-            volume_shares=b.volume_shares,
-            iv30_decimal=iv30_by_entry_date.get(b.trade_date, b.iv30_decimal),
-        )
-        for b in raw_target_bars
-    )
-
     peer_set = set(peer_tickers)
-    scoped_earnings = tuple(
-        EarningsReport(
-            event_id=r.event_id,
-            ticker=r.ticker,
-            role="target" if r.ticker == target_ticker else "peer_primary",
-            fiscal_quarter=r.fiscal_quarter,
-            report_date=r.report_date,
-            session=r.session,
-            eps_estimate_per_share=r.eps_estimate_per_share,
-            eps_actual_per_share=r.eps_actual_per_share,
-            revenue_estimate_millions=None,
-            revenue_actual_millions=None,
-            guidance_estimate_millions=None,
-            guidance_actual_millions=None,
-        )
-        for r in fx.earnings
-        if r.ticker == target_ticker or (r.ticker in peer_set and r.ticker != target_ticker)
-    )
-
     return ModeledSemisDataset(
-        overlay_kind=OVERLAY_KIND_LABEL,
-        target_ticker=target_ticker,
-        vrp_multiplier=vrp_multiplier,
-        daily_bars=updated_bars,
-        earnings=scoped_earnings,
-        option_chains=tuple(all_chains),
-        target_event_ids=tuple(valid_event_ids),
-        skipped_events=tuple(skipped_events),
+        OVERLAY_KIND_LABEL, target_ticker, vrp_multiplier,
+        tuple(
+            replace(b, iv30_decimal=iv30_by_entry.get(b.trade_date, b.iv30_decimal))
+            for b in raw_target_bars
+        ),
+        tuple(
+            replace(r, role="target" if r.ticker == target_ticker else "peer_primary")
+            for r in fx.earnings
+            if r.ticker == target_ticker or (r.ticker in peer_set and r.ticker != target_ticker)
+        ),
+        tuple(all_chains), tuple(valid_ids), tuple(skipped),
     )
-
-
-def _summarize_overlay_trades(
-    decisions_and_pnls: Sequence[tuple[TradeDecision, float]],
-) -> dict[str, Any]:
-    pnls = np.asarray([p for _, p in decisions_and_pnls], dtype=np.float64)
-    total_pnl = float(np.sum(pnls)) if pnls.size > 0 else 0.0
-    cum = np.cumsum(pnls) if pnls.size > 0 else np.asarray([], dtype=np.float64)
-    running_peak = np.maximum.accumulate(np.concatenate(([0.0], cum)))[1:] if cum.size > 0 else cum
-    max_dd = float(np.max(running_peak - cum)) if cum.size > 0 else 0.0
-    ex_best = float(total_pnl - max(0.0, float(np.max(pnls)))) if pnls.size > 0 else 0.0
-
-    trades = [(d, p) for d, p in decisions_and_pnls if d.structure_name != "NO_TRADE"]
-    vol_names = {
-        "long_atm_straddle",
-        "long_otm_strangle",
-        "short_iron_condor",
-        "short_iron_butterfly",
-    }
-    vol_count = sum(1 for d, _ in trades if d.structure_name in vol_names)
-    dir_count = len(trades) - vol_count
-    win_rate = float(sum(1 for _, p in trades if p > 0.0) / len(trades)) if trades else 0.0
-    avg_max_loss = (
-        float(np.mean([d.analytical_max_loss_dollars for d, _ in trades])) if trades else 0.0
-    )
-
-    return {
-        "n_events": len(decisions_and_pnls),
-        "trade_count": len(trades),
-        "directional_count": dir_count,
-        "vol_count": vol_count,
-        "total_pnl": round(total_pnl, 2),
-        "mean_pnl_per_event": round(total_pnl / len(decisions_and_pnls), 2)
-        if decisions_and_pnls
-        else 0.0,
-        "ex_best_trade_pnl": round(ex_best, 2),
-        "max_drawdown": round(max_dd, 2),
-        "win_rate": round(win_rate, 4),
-        "avg_max_loss": round(avg_max_loss, 2),
-    }
 
 
 def evaluate_public_semis_options_overlay(
@@ -1006,25 +672,14 @@ def evaluate_public_semis_options_overlay(
 ) -> dict[str, Any]:
     """Evaluate Layer B explicitly modeled BS options overlay under strict PIT."""
     fx = fixture if fixture is not None else load_public_semis_fixture()
-    strategies = {
-        "continuous_vol_ramp": ContinuousVolRamp(),
-        "kelly_naive": KellyStructureOptimizer(
-            KellyConfig(p_null=0.0, strategy_name="kelly_naive")
-        ),
-        "kelly_null_shrunk": KellyStructureOptimizer(
-            KellyConfig(p_null=0.30, strategy_name="kelly_null_shrunk")
-        ),
-    }
+    strategies = make_canonical_strategies()
 
     by_target: dict[str, Any] = {}
     for target in targets:
         by_vrp: dict[str, Any] = {}
         for vrp in vrp_multipliers:
             ds = build_public_semis_modeled_dataset(
-                fx,
-                target_ticker=target,
-                vrp_multiplier=vrp,
-                peer_tickers=peer_tickers,
+                fx, target_ticker=target, vrp_multiplier=vrp, peer_tickers=peer_tickers
             )
             exit_chains_by_key: dict[tuple[date, date], list[OptionQuote]] = {}
             for q in ds.option_chains:
@@ -1033,41 +688,33 @@ def evaluate_public_semis_options_overlay(
 
             strat_results: dict[str, Any] = {}
             for strat_name, engine in strategies.items():
-                decisions_and_pnls: list[tuple[TradeDecision, float]] = []
+                pnls: list[float] = []
+                names: list[str] = []
+                max_losses: list[float] = []
                 for event_id in ds.target_event_ids:
                     ctx = build_event_context(
-                        ds.daily_bars,
-                        ds.earnings,
-                        ds.option_chains,
-                        target_event_id=event_id,
-                        cv_mode=cv_mode,
+                        ds.daily_bars, ds.earnings, ds.option_chains,
+                        target_event_id=event_id, cv_mode=cv_mode,
                     )
-                    decision = engine.decide(ctx)
-                    if decision.structure_name == "NO_TRADE":
-                        decisions_and_pnls.append((decision, 0.0))
-                    else:
-                        audit_structure_risk(
-                            decision.legs,
+                    dec = engine.decide(ctx)
+                    pnls.append(
+                        realize_decision_pnl(
+                            dec, exit_chains_by_key[(ctx.exit_date, ctx.expiration_date)],
                             max_risk_cap_dollars=ctx.max_risk_cap_dollars,
                             commission_per_contract_dollars=ctx.commission_per_contract_dollars,
-                            strict=True,
                         )
-                        exit_chain = exit_chains_by_key[(ctx.exit_date, ctx.expiration_date)]
-                        realized = compute_realized_pnl(
-                            decision.legs,
-                            exit_chain,
-                            commission_per_contract_dollars=ctx.commission_per_contract_dollars,
-                        )
-                        decisions_and_pnls.append((decision, realized.net_pnl_dollars))
+                    )
+                    names.append(dec.structure_name)
+                    max_losses.append(dec.analytical_max_loss_dollars)
 
-                strat_results[strat_name] = _summarize_overlay_trades(decisions_and_pnls)
+                strat_results[strat_name] = summarize_trade_pnls(pnls, names, max_losses)
 
             by_vrp[f"vrp_{vrp:.2f}"] = {
                 "overlay_kind": OVERLAY_KIND_LABEL,
                 "vrp_multiplier": vrp,
                 "n_valid_events": len(ds.target_event_ids),
                 "skipped_events": [
-                    {"event_id": eid, "reason": reason} for eid, reason in ds.skipped_events
+                    {"event_id": eid, "reason": r} for eid, r in ds.skipped_events
                 ],
                 "strategies": strat_results,
             }
@@ -1085,37 +732,17 @@ def evaluate_public_semis_options_overlay(
 
 def _main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Public semiconductors offline fixture manager and Yahoo Finance refresher."
+        description="Public semiconductors fixture manager and Yahoo refresher."
     )
-    parser.add_argument(
-        "--refresh",
-        action="store_true",
-        help="Fetch live Yahoo Finance data and overwrite src/data/fixtures/public_semis.json.",
-    )
-    parser.add_argument(
-        "--out",
-        type=Path,
-        default=DEFAULT_FIXTURE_PATH,
-        help="Output JSON fixture path (used with --refresh).",
-    )
+    parser.add_argument("--refresh", action="store_true")
+    parser.add_argument("--out", type=Path, default=DEFAULT_FIXTURE_PATH)
     args = parser.parse_args(argv)
-
     if args.refresh:
-        payload = refresh_public_semis_fixture(out_path=args.out)
-        meta = payload["metadata"]
-        counts = {t: len(rows) for t, rows in payload["daily_bars"].items()}
-        e_counts: dict[str, int] = {}
-        for rec in payload["earnings"]:
-            e_counts[rec["ticker"]] = e_counts.get(rec["ticker"], 0) + 1
+        refresh_public_semis_fixture(out_path=args.out)
         print(f"Refreshed {args.out}")
-        print(f"Daily bars by ticker: {counts}")
-        print(f"Aligned earnings by ticker: {e_counts}")
-        print(f"Dropped missing EPS rows: {meta['dropped_missing_eps_rows_by_ticker']}")
         return 0
-
     fx = load_public_semis_fixture(args.out)
-    print(f"Loaded offline fixture: {args.out}")
-    print(f"Tickers: {fx.metadata['tickers']}, earnings={len(fx.earnings)}")
+    print(f"Loaded offline fixture: {args.out} (earnings={len(fx.earnings)})")
     return 0
 
 

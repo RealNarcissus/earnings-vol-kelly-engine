@@ -63,9 +63,9 @@ from src.schemas import (
 from src.strategy.kelly_optimizer import (
     KellyConfig,
     KellyStructureOptimizer,
-    _build_market_null_log_return_grid,
-    _build_nig_log_return_grid,
-    _mixture_ce_log_wealth,
+    build_market_null_log_return_grid,
+    build_nig_log_return_grid,
+    mixture_ce_log_wealth,
 )
 
 _BASE_DATE: date = date(2025, 7, 15)
@@ -1334,10 +1334,10 @@ def test_kelly_martingale_centering_null_and_nig_hypothesis(
         null_scale=0.075,
         null_df=8.0,
     )
-    r_nig_zero = _build_nig_log_return_grid(
+    r_nig_zero = build_nig_log_return_grid(
         fc_zero, u, risk_free_rate_decimal=rate, dt_hold=dt_hold, log_return_clip=clip
     )
-    r_nig_mean = _build_nig_log_return_grid(
+    r_nig_mean = build_nig_log_return_grid(
         replace(fc_zero, nig_mean=nig_mean),
         u,
         risk_free_rate_decimal=rate,
@@ -1363,7 +1363,7 @@ def test_kelly_martingale_centering_null_and_nig_hypothesis(
         ),
     ]
     smile = fit_entry_smile(quotes, 100.0, iv30)
-    r_null = _build_market_null_log_return_grid(
+    r_null = build_market_null_log_return_grid(
         smile,
         u,
         entry_dte_calendar=entry_dte,
@@ -1472,7 +1472,7 @@ def test_kelly_concave_unimodality_binary_search_and_gamma_monotonicity_hypothes
             return -math.inf
         if wl is not None and float(np.min(wl)) <= 1e-9:
             return -math.inf
-        return kf * _mixture_ce_log_wealth(
+        return kf * mixture_ce_log_wealth(
             wn, wl, w_nig=w_nig, w_null=w_null, risk_aversion_gamma=gamma
         )
 
@@ -1560,13 +1560,13 @@ def test_kelly_p_null_monotonic_shrinkage_and_boundary_isolation_hypothesis(
     best2 = max(e.ce_log_wealth_bps for e in evals2 if e.rejected_reason is None)
     assert best2 <= best1 + 1e-9
 
-    # p_null == 0.0 boundary isolation on _mixture_ce_log_wealth (zero dependence on null component)
+    # p_null == 0.0 boundary isolation on mixture_ce_log_wealth (zero dependence on null component)
     w_nig = np.asarray([0.95, 1.02, 1.10], dtype=np.float64)
     w_null_a = np.asarray([0.50, 0.90, 1.00], dtype=np.float64)
     w_null_b = np.asarray([1.20, 1.50, 2.00], dtype=np.float64)
-    assert _mixture_ce_log_wealth(
+    assert mixture_ce_log_wealth(
         w_nig, w_null_a, w_nig=1.0, w_null=0.0, risk_aversion_gamma=gamma
-    ) == _mixture_ce_log_wealth(w_nig, w_null_b, w_nig=1.0, w_null=0.0, risk_aversion_gamma=gamma)
+    ) == mixture_ce_log_wealth(w_nig, w_null_b, w_nig=1.0, w_null=0.0, risk_aversion_gamma=gamma)
 
 
 @given(
@@ -1697,7 +1697,7 @@ def test_kelly_counterexamples_and_discrete_switch_theorem() -> None:
         null_df=4.0,
         null_mean=0.0,
     )
-    rn = _build_nig_log_return_grid(
+    rn = build_nig_log_return_grid(
         fc, u, risk_free_rate_decimal=0.04, dt_hold=1.0 / 365.0, log_return_clip=4.0
     )
     assert math.isclose(
@@ -1745,11 +1745,11 @@ def test_kelly_counterexamples_and_discrete_switch_theorem() -> None:
     # Counterexample #6: Near-unity CRRA gamma = 1 + 2.22e-16 previously cancelled to -0.0
     w_ce6 = np.ones(21, dtype=np.float64)
     w_ce6[-1] = 1.0 + 1.0 / 20_000.0
-    ce_g1 = _mixture_ce_log_wealth(w_ce6, None, w_nig=1.0, w_null=0.0, risk_aversion_gamma=1.0)
-    ce_geps = _mixture_ce_log_wealth(
+    ce_g1 = mixture_ce_log_wealth(w_ce6, None, w_nig=1.0, w_null=0.0, risk_aversion_gamma=1.0)
+    ce_geps = mixture_ce_log_wealth(
         w_ce6, None, w_nig=1.0, w_null=0.0, risk_aversion_gamma=1.0000000000000002
     )
-    ce_g2 = _mixture_ce_log_wealth(w_ce6, None, w_nig=1.0, w_null=0.0, risk_aversion_gamma=2.0)
+    ce_g2 = mixture_ce_log_wealth(w_ce6, None, w_nig=1.0, w_null=0.0, risk_aversion_gamma=2.0)
     assert ce_g1 >= ce_geps >= ce_g2 > 2.3e-6
 
     # Empty-history n=0 prior exact recovery without 1-ULP round-trip drift

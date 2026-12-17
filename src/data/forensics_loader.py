@@ -17,6 +17,9 @@ import numpy as np
 import pandas as pd
 
 from src.schemas import (
+    DAILY_BARS_COLUMNS,
+    EARNINGS_COLUMNS,
+    OPTION_CHAINS_COLUMNS,
     AuditCode,
     AuditIssue,
     CompanyRole,
@@ -28,46 +31,20 @@ from src.schemas import (
     SnapshotKind,
 )
 
-DAILY_BARS_REQUIRED_COLS: tuple[str, ...] = (
-    "ticker",
-    "trade_date",
-    "open",
-    "high",
-    "low",
-    "close",
-    "volume",
-    "iv30",
-)
-EARNINGS_REQUIRED_COLS: tuple[str, ...] = (
-    "event_id",
-    "ticker",
-    "role",
-    "fiscal_quarter",
-    "report_date",
-    "session",
-    "eps_est",
-    "eps_act",
-    "rev_est_m",
-    "rev_act_m",
-    "guide_est_m",
-    "guide_act_m",
-)
-OPTION_CHAINS_REQUIRED_COLS: tuple[str, ...] = (
-    "event_id",
-    "ticker",
-    "quote_date",
-    "expiration_date",
-    "snapshot",
-    "option_type",
-    "strike",
-    "bid",
-    "ask",
-    "iv",
-    "underlying_spot",
-    "dte_calendar",
-    "volume",
-    "open_interest",
-)
+DAILY_BARS_REQUIRED_COLS: tuple[str, ...] = DAILY_BARS_COLUMNS
+EARNINGS_REQUIRED_COLS: tuple[str, ...] = EARNINGS_COLUMNS
+OPTION_CHAINS_REQUIRED_COLS: tuple[str, ...] = OPTION_CHAINS_COLUMNS
+
+MARKET_TABLE_DTYPES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "daily_bars": (("open", "high", "low", "close", "iv30"), ("volume",)),
+    "earnings": (
+        ("eps_est", "eps_act", "rev_est_m", "rev_act_m", "guide_est_m", "guide_act_m"), ()
+    ),
+    "option_chains": (
+        ("strike", "bid", "ask", "iv", "underlying_spot"),
+        ("dte_calendar", "volume", "open_interest"),
+    ),
+}
 
 _CANDIDATE_SPLIT_FACTORS: tuple[int, ...] = (2, 3, 4, 5, 10)
 _RENAME_CONTINUITY_MIN: float = 0.75
@@ -88,7 +65,6 @@ class ForensicsResult:
 
 
 def _parse_iso_date(value: object) -> date:
-    """Parse an ISO date string or ``datetime.date`` into a timezone-invariant ``date``."""
     if isinstance(value, date) and not isinstance(value, datetime):
         return value
     if isinstance(value, str):
@@ -112,15 +88,14 @@ def _normalize_date_column(df: pd.DataFrame, col: str) -> pd.DataFrame:
         and all(isinstance(v, date) and not isinstance(v, datetime) for v in df[col])
     ):
         return df
-    df = df.copy()
-    df[col] = [_parse_iso_date(v) for v in df[col]]
-    return df
+    out = df.copy()
+    out[col] = [_parse_iso_date(v) for v in out[col]]
+    return out
 
 
 def _rows_equal(row_a: pd.Series, row_b: pd.Series) -> bool:
     for col in row_a.index:
-        va = row_a[col]
-        vb = row_b[col]
+        va, vb = row_a[col], row_b[col]
         if bool(pd.isna(va)) and bool(pd.isna(vb)):
             continue
         if isinstance(va, (float, np.floating)) and isinstance(vb, (float, np.floating)):
@@ -131,46 +106,57 @@ def _rows_equal(row_a: pd.Series, row_b: pd.Series) -> bool:
     return True
 
 
-def _step1_deduplicate_bars(
-    bars: pd.DataFrame,
+def _emit_masked_issue(
     issues: list[AuditIssue],
-) -> pd.DataFrame:
-    """Step 1: Detect exact duplicate (ticker, trade_date) bars; fail loud on conflicts."""
+    df: pd.DataFrame,
+    mask: pd.Series,
+    date_col: str,
+    *,
+    code: AuditCode,
+    table_name: str,
+    rule: str,
+    fix: str,
+    ticker: str,
+    details: tuple[tuple[str, str], ...],
+) -> int:
+    count = int(np.count_nonzero(mask.to_numpy()))
+    if count <= 0:
+        return 0
+    dates = sorted(cast(list[date], list(df.loc[mask, date_col])))
+    issues.append(
+        AuditIssue(code, table_name, count, rule, fix, ticker, (dates[0], dates[-1]), details)
+    )
+    return count
+
+
+def _step1_deduplicate_bars(bars: pd.DataFrame, issues: list[AuditIssue]) -> pd.DataFrame:
     dup_mask = bars.duplicated(subset=["ticker", "trade_date"], keep=False)
     if not bool(dup_mask.any()):
         return bars
 
-    dup_subset = bars.loc[dup_mask]
     dates_by_ticker: dict[str, list[date]] = {}
     removed_by_ticker: dict[str, int] = {}
-
-    for key, group in dup_subset.groupby(["ticker", "trade_date"], sort=False):
-        ticker_val, trade_date_val = cast(tuple[str, date], key)
+    for key, group in bars.loc[dup_mask].groupby(["ticker", "trade_date"], sort=False):
+        t_val, d_val = cast(tuple[str, date], key)
         first_row = group.iloc[0]
-        for idx in range(1, len(group)):
-            if not _rows_equal(first_row, group.iloc[idx]):
-                raise ValueError(
-                    f"Conflicting non-identical duplicate daily_bars rows for "
-                    f"({ticker_val!r}, {trade_date_val})"
-                )
-        removed_by_ticker[ticker_val] = removed_by_ticker.get(ticker_val, 0) + (len(group) - 1)
-        dates_by_ticker.setdefault(ticker_val, []).append(trade_date_val)
+        if any(not _rows_equal(first_row, group.iloc[idx]) for idx in range(1, len(group))):
+            raise ValueError(
+                f"Conflicting non-identical duplicate daily_bars rows for ({t_val!r}, {d_val})"
+            )
+        removed_by_ticker[t_val] = removed_by_ticker.get(t_val, 0) + (len(group) - 1)
+        dates_by_ticker.setdefault(t_val, []).append(d_val)
 
     cleaned = bars.loc[~bars.duplicated(subset=["ticker", "trade_date"], keep="first")].reset_index(
         drop=True
     )
-    for ticker_val, count in removed_by_ticker.items():
-        affected_dates = sorted(dates_by_ticker[ticker_val])
+    for t_val, count in removed_by_ticker.items():
+        ds = sorted(dates_by_ticker[t_val])
         issues.append(
             AuditIssue(
-                code=AuditCode.DUPLICATE_BAR,
-                table_name="daily_bars",
-                affected_rows=count,
-                detection_rule="Exact duplicate (ticker, trade_date) key in daily_bars",
-                deterministic_fix="Deduplicated identical rows keeping first occurrence",
-                ticker=ticker_val,
-                date_range=(affected_dates[0], affected_dates[-1]),
-                details=(("duplicate_dates", ",".join(d.isoformat() for d in affected_dates)),),
+                AuditCode.DUPLICATE_BAR, "daily_bars", count,
+                "Exact duplicate (ticker, trade_date) key in daily_bars",
+                "Deduplicated identical rows keeping first occurrence",
+                t_val, (ds[0], ds[-1]), (("duplicate_dates", ",".join(d.isoformat() for d in ds)),),
             )
         )
     return cleaned
@@ -182,7 +168,6 @@ def _step2_unify_ticker_renames(
     chains: pd.DataFrame,
     issues: list[AuditIssue],
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Step 2: Autonomously match strictly adjacent 1-to-1 ticker renames and unify."""
     if bars.empty:
         return bars, earnings, chains
 
@@ -190,187 +175,101 @@ def _step2_unify_ticker_renames(
     if len(exchange_cal) < 2:
         return bars, earnings, chains
 
-    cal_pos: dict[date, int] = {d: idx for idx, d in enumerate(exchange_cal)}
-    global_min = exchange_cal[0]
-    global_max = exchange_cal[-1]
-
-    # Gather endpoints per ticker
+    cal_pos = {d: idx for idx, d in enumerate(exchange_cal)}
+    global_min, global_max = exchange_cal[0], exchange_cal[-1]
     endpoints: dict[str, tuple[date, date, float, float]] = {}
     for ticker_val, grp in bars.groupby("ticker", sort=False):
-        t_str = str(ticker_val)
         ordered = grp.sort_values("trade_date")
-        min_d = cast(date, ordered["trade_date"].iloc[0])
-        max_d = cast(date, ordered["trade_date"].iloc[-1])
-        first_open = float(ordered["open"].iloc[0])
-        last_close = float(ordered["close"].iloc[-1])
-        endpoints[t_str] = (min_d, max_d, first_open, last_close)
+        endpoints[str(ticker_val)] = (
+            cast(date, ordered["trade_date"].iloc[0]),
+            cast(date, ordered["trade_date"].iloc[-1]),
+            float(ordered["open"].iloc[0]),
+            float(ordered["close"].iloc[-1]),
+        )
 
     ended = [t for t, (_, max_d, _, _) in endpoints.items() if max_d < global_max]
     started = [t for t, (min_d, _, _, _) in endpoints.items() if min_d > global_min]
-
     if not ended or not started:
         return bars, earnings, chains
 
     matches_by_old: dict[str, list[str]] = {t: [] for t in ended}
     matches_by_new: dict[str, list[str]] = {t: [] for t in started}
-
     for old_t in ended:
         _, old_max, _, old_close = endpoints[old_t]
-        old_pos = cal_pos[old_max]
         for new_t in started:
             if old_t == new_t:
                 continue
             new_min, _, new_open, _ = endpoints[new_t]
-            if cal_pos[new_min] != old_pos + 1:
-                continue
-            ratio = old_close / new_open
-            if _RENAME_CONTINUITY_MIN <= ratio <= _RENAME_CONTINUITY_MAX:
+            if cal_pos[new_min] == cal_pos[old_max] + 1 and (
+                _RENAME_CONTINUITY_MIN <= (old_close / new_open) <= _RENAME_CONTINUITY_MAX
+            ):
                 matches_by_old[old_t].append(new_t)
                 matches_by_new[new_t].append(old_t)
 
-    # Enforce strict unique 1-to-1 candidate matching
-    for old_t, candidates in matches_by_old.items():
-        if len(candidates) > 1:
-            raise ValueError(
-                f"Ambiguous ticker rename: ended ticker {old_t!r} matches multiple "
-                f"started candidates {candidates!r}"
-            )
-    for new_t, candidates in matches_by_new.items():
-        if len(candidates) > 1:
-            raise ValueError(
-                f"Ambiguous ticker rename: started ticker {new_t!r} matched by multiple "
-                f"ended candidates {candidates!r}"
-            )
+    for old_t, c in matches_by_old.items():
+        if len(c) > 1:
+            raise ValueError(f"Ambiguous ticker rename: ended ticker {old_t!r} matches {c!r}")
+    for new_t, c in matches_by_new.items():
+        if len(c) > 1:
+            raise ValueError(f"Ambiguous ticker rename: started ticker {new_t!r} matched by {c!r}")
 
-    rename_pairs = [
-        (old_t, cands[0]) for old_t, cands in matches_by_old.items() if len(cands) == 1
-    ]
+    rename_pairs = [(old_t, c[0]) for old_t, c in matches_by_old.items() if len(c) == 1]
     if not rename_pairs:
         return bars, earnings, chains
 
-    bars = bars.copy()
-    earnings = earnings.copy()
-    chains = chains.copy()
-
+    bars, earnings, chains = bars.copy(), earnings.copy(), chains.copy()
     for old_t, new_t in rename_pairs:
-        old_min, old_max, _, old_close = endpoints[old_t]
+        _, old_max, _, old_close = endpoints[old_t]
         new_min, _, new_open, _ = endpoints[new_t]
         ratio = old_close / new_open
         rule = (
-            f"Ended ticker {old_t!r} (max_date={old_max.isoformat()}) strictly adjacent on "
-            f"exchange calendar to started ticker {new_t!r} (min_date={new_min.isoformat()}) "
-            f"with close/open ratio={ratio:.4f} in "
-            f"[{_RENAME_CONTINUITY_MIN}, {_RENAME_CONTINUITY_MAX}]"
+            f"Ended ticker {old_t!r} ({old_max.isoformat()}) adjacent to "
+            f"{new_t!r} ({new_min.isoformat()}) close/open={ratio:.4f}"
         )
         fix = f"Unified ticker {old_t!r} -> {new_t!r} and event_id prefix {old_t}_ -> {new_t}_"
         details = (
-            ("old_ticker", old_t),
-            ("new_ticker", new_t),
-            ("rename_date", new_min.isoformat()),
-            ("continuity_ratio", f"{ratio:.6f}"),
+            ("old_ticker", old_t), ("new_ticker", new_t),
+            ("rename_date", new_min.isoformat()), ("continuity_ratio", f"{ratio:.6f}"),
         )
-
-        # daily_bars
-        b_mask = bars["ticker"] == old_t
-        b_count = int(np.count_nonzero(b_mask.to_numpy()))
-        if b_count > 0:
-            bars.loc[b_mask, "ticker"] = new_t
-            issues.append(
-                AuditIssue(
-                    code=AuditCode.TICKER_RENAME,
-                    table_name="daily_bars",
-                    affected_rows=b_count,
-                    detection_rule=rule,
-                    deterministic_fix=fix,
-                    ticker=new_t,
-                    date_range=(old_min, old_max),
-                    details=details,
-                )
-            )
-
-        # earnings
-        e_mask = earnings["ticker"] == old_t
-        e_count = int(np.count_nonzero(e_mask.to_numpy()))
-        if e_count > 0:
-            e_dates = sorted(cast(list[date], list(earnings.loc[e_mask, "report_date"])))
-            earnings.loc[e_mask, "ticker"] = new_t
-            earnings.loc[e_mask, "event_id"] = [
-                f"{new_t}_{eid[len(old_t) + 1:]}" if eid.startswith(f"{old_t}_") else eid
-                for eid in earnings.loc[e_mask, "event_id"].astype(str)
-            ]
-            issues.append(
-                AuditIssue(
-                    code=AuditCode.TICKER_RENAME,
-                    table_name="earnings",
-                    affected_rows=e_count,
-                    detection_rule=rule,
-                    deterministic_fix=fix,
-                    ticker=new_t,
-                    date_range=(e_dates[0], e_dates[-1]),
-                    details=details,
-                )
-            )
-
-        # option_chains
-        c_mask = chains["ticker"] == old_t
-        c_count = int(np.count_nonzero(c_mask.to_numpy()))
-        if c_count > 0:
-            c_dates = sorted(cast(list[date], list(chains.loc[c_mask, "quote_date"])))
-            chains.loc[c_mask, "ticker"] = new_t
-            chains.loc[c_mask, "event_id"] = [
-                f"{new_t}_{eid[len(old_t) + 1:]}" if eid.startswith(f"{old_t}_") else eid
-                for eid in chains.loc[c_mask, "event_id"].astype(str)
-            ]
-            issues.append(
-                AuditIssue(
-                    code=AuditCode.TICKER_RENAME,
-                    table_name="option_chains",
-                    affected_rows=c_count,
-                    detection_rule=rule,
-                    deterministic_fix=fix,
-                    ticker=new_t,
-                    date_range=(c_dates[0], c_dates[-1]),
-                    details=details,
-                )
-            )
-
+        for tbl_name, df, date_col, has_eid in (
+            ("daily_bars", bars, "trade_date", False),
+            ("earnings", earnings, "report_date", True),
+            ("option_chains", chains, "quote_date", True),
+        ):
+            mask = cast(pd.Series, df["ticker"] == old_t)
+            if _emit_masked_issue(
+                issues, df, mask, date_col, code=AuditCode.TICKER_RENAME,
+                table_name=tbl_name, rule=rule, fix=fix, ticker=new_t, details=details,
+            ):
+                df.loc[mask, "ticker"] = new_t
+                if has_eid:
+                    df.loc[mask, "event_id"] = [
+                        f"{new_t}_{eid[len(old_t) + 1 :]}" if eid.startswith(f"{old_t}_") else eid
+                        for eid in df.loc[mask, "event_id"].astype(str)
+                    ]
     return bars, earnings, chains
 
 
 def _step3_detect_missing_days(
-    bars: pd.DataFrame,
-    issues: list[AuditIssue],
+    bars: pd.DataFrame, issues: list[AuditIssue]
 ) -> dict[str, tuple[date, ...]]:
-    """Step 3: Detect union-calendar gaps inside [ticker_min, ticker_max]; never forward-fill."""
     missing_by_ticker: dict[str, tuple[date, ...]] = {}
     if bars.empty:
         return missing_by_ticker
-
     union_cal = sorted(set(bars["trade_date"]))
     for ticker_val, grp in bars.groupby("ticker", sort=False):
-        t_str = str(ticker_val)
-        present = set(grp["trade_date"])
-        t_min = min(present)
-        t_max = max(present)
+        t_str, present = str(ticker_val), set(grp["trade_date"])
+        t_min, t_max = min(present), max(present)
         missing = tuple(d for d in union_cal if t_min <= d <= t_max and d not in present)
         if missing:
             missing_by_ticker[t_str] = missing
             issues.append(
                 AuditIssue(
-                    code=AuditCode.MISSING_TRADING_DAY,
-                    table_name="daily_bars",
-                    affected_rows=len(missing),
-                    detection_rule=(
-                        "Date present in union exchange calendar within "
-                        "[ticker_min, ticker_max] but absent for ticker"
-                    ),
-                    deterministic_fix=(
-                        "Preserved gap unfilled (zero forward-fill) and recorded in "
-                        "missing_dates_by_ticker"
-                    ),
-                    ticker=t_str,
-                    date_range=(missing[0], missing[-1]),
-                    details=(("missing_dates", ",".join(d.isoformat() for d in missing)),),
+                    AuditCode.MISSING_TRADING_DAY, "daily_bars", len(missing),
+                    "Union calendar date missing within [ticker_min, ticker_max]",
+                    "Preserved gap unfilled and recorded in missing_dates_by_ticker",
+                    t_str, (missing[0], missing[-1]),
+                    (("missing_dates", ",".join(d.isoformat() for d in missing)),),
                 )
             )
     return missing_by_ticker
@@ -382,220 +281,120 @@ def _step4_adjust_unadjusted_splits(
     chains: pd.DataFrame,
     issues: list[AuditIssue],
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Step 4: Detect unadjusted integer splits and adjust strictly < split_date."""
     if bars.empty:
         return bars, earnings, chains
 
-    detected_splits: list[tuple[str, date, int, float, float]] = []
+    detected: list[tuple[str, date, int, float, float]] = []
     for ticker_val, grp in bars.groupby("ticker", sort=False):
-        t_str = str(ticker_val)
         ordered = grp.sort_values("trade_date")
         dates_arr = list(ordered["trade_date"])
         opens_arr = ordered["open"].to_numpy(dtype=np.float64)
         closes_arr = ordered["close"].to_numpy(dtype=np.float64)
-
         for i in range(1, len(dates_arr)):
-            open_ratio = closes_arr[i - 1] / opens_arr[i]
-            close_ratio = closes_arr[i - 1] / closes_arr[i]
-            matched_k: int | None = None
-            best_err = float("inf")
+            open_r, close_r = closes_arr[i - 1] / opens_arr[i], closes_arr[i - 1] / closes_arr[i]
+            matched_k, best_err = None, float("inf")
             for k in _CANDIDATE_SPLIT_FACTORS:
-                open_err = abs(open_ratio - k) / k
-                close_err = abs(close_ratio - k) / k
+                open_err, close_err = abs(open_r - k) / k, abs(close_r - k) / k
                 if open_err <= 0.10 and close_err <= 0.20 and open_err < best_err:
-                    best_err = open_err
-                    matched_k = k
+                    best_err, matched_k = open_err, k
             if matched_k is not None:
-                detected_splits.append(
-                    (
-                        t_str,
-                        cast(date, dates_arr[i]),
-                        matched_k,
-                        float(open_ratio),
-                        float(close_ratio),
-                    )
-                )
+                d_s = cast(date, dates_arr[i])
+                detected.append((str(ticker_val), d_s, matched_k, float(open_r), float(close_r)))
 
-    if not detected_splits:
+    if not detected:
         return bars, earnings, chains
-
-    bars = bars.copy()
-    earnings = earnings.copy()
-    chains = chains.copy()
-
-    for t_str, split_date, factor, open_ratio, close_ratio in detected_splits:
-        rule = (
-            f"Consecutive-bar overnight close/open={open_ratio:.4f} within +/-10% of "
-            f"{factor}:1 split corroborated by close/close={close_ratio:.4f} within +/-20%"
-        )
+    bars, earnings, chains = bars.copy(), earnings.copy(), chains.copy()
+    for t_str, split_date, factor, open_r, close_r in detected:
+        iso = split_date.isoformat()
+        rule = f"Close/open={open_r:.4f} ~ {factor}:1 split (close/close={close_r:.4f})"
         details = (
-            ("split_date", split_date.isoformat()),
-            ("split_factor", str(factor)),
-            ("open_ratio", f"{open_ratio:.6f}"),
-            ("close_ratio", f"{close_ratio:.6f}"),
+            ("split_date", iso), ("split_factor", str(factor)),
+            ("open_ratio", f"{open_r:.6f}"), ("close_ratio", f"{close_r:.6f}"),
         )
-
-        # daily_bars strictly < split_date
-        b_mask = (bars["ticker"] == t_str) & (bars["trade_date"] < split_date)
-        b_count = int(np.count_nonzero(b_mask.to_numpy()))
-        if b_count > 0:
-            for col in ("open", "high", "low", "close"):
-                bars.loc[b_mask, col] = bars.loc[b_mask, col] / float(factor)
-            bars.loc[b_mask, "volume"] = (bars.loc[b_mask, "volume"] * factor).astype(np.int64)
-            b_dates = sorted(cast(list[date], list(bars.loc[b_mask, "trade_date"])))
-            issues.append(
-                AuditIssue(
-                    code=AuditCode.UNADJUSTED_SPLIT,
-                    table_name="daily_bars",
-                    affected_rows=b_count,
-                    detection_rule=rule,
-                    deterministic_fix=(
-                        f"Divided OHLC by {factor} and multiplied volume by {factor} "
-                        f"for trade_date < {split_date.isoformat()}"
-                    ),
-                    ticker=t_str,
-                    date_range=(b_dates[0], b_dates[-1]),
-                    details=details,
-                )
-            )
-
-        # earnings strictly < split_date
-        e_mask = (earnings["ticker"] == t_str) & (earnings["report_date"] < split_date)
-        e_count = int(np.count_nonzero(e_mask.to_numpy()))
-        if e_count > 0:
-            for col in ("eps_est", "eps_act"):
-                earnings.loc[e_mask, col] = earnings.loc[e_mask, col] / float(factor)
-            e_dates = sorted(cast(list[date], list(earnings.loc[e_mask, "report_date"])))
-            issues.append(
-                AuditIssue(
-                    code=AuditCode.UNADJUSTED_SPLIT,
-                    table_name="earnings",
-                    affected_rows=e_count,
-                    detection_rule=rule,
-                    deterministic_fix=(
-                        f"Divided eps_est and eps_act by {factor} "
-                        f"for report_date < {split_date.isoformat()}"
-                    ),
-                    ticker=t_str,
-                    date_range=(e_dates[0], e_dates[-1]),
-                    details=details,
-                )
-            )
-
-        # option_chains strictly < split_date
-        c_mask = (chains["ticker"] == t_str) & (chains["quote_date"] < split_date)
-        c_count = int(np.count_nonzero(c_mask.to_numpy()))
-        if c_count > 0:
-            for col in ("strike", "bid", "ask", "underlying_spot"):
-                chains.loc[c_mask, col] = chains.loc[c_mask, col] / float(factor)
-            chains.loc[c_mask, "volume"] = (chains.loc[c_mask, "volume"] * factor).astype(np.int64)
-            chains.loc[c_mask, "open_interest"] = (
-                chains.loc[c_mask, "open_interest"] * factor
-            ).astype(np.int64)
-            c_dates = sorted(cast(list[date], list(chains.loc[c_mask, "quote_date"])))
-            issues.append(
-                AuditIssue(
-                    code=AuditCode.UNADJUSTED_SPLIT,
-                    table_name="option_chains",
-                    affected_rows=c_count,
-                    detection_rule=rule,
-                    deterministic_fix=(
-                        f"Divided strike/bid/ask/underlying_spot by {factor} and multiplied "
-                        f"volume/OI by {factor} for quote_date < {split_date.isoformat()}"
-                    ),
-                    ticker=t_str,
-                    date_range=(c_dates[0], c_dates[-1]),
-                    details=details,
-                )
-            )
-
+        specs = (
+            ("daily_bars", bars, "trade_date", ("open", "high", "low", "close"), ("volume",),
+             f"Divided OHLC by {factor}, scaled volume by {factor} < {iso}"),
+            ("earnings", earnings, "report_date", ("eps_est", "eps_act"), (),
+             f"Divided eps_est/eps_act by {factor} < {iso}"),
+            ("option_chains", chains, "quote_date", ("strike", "bid", "ask", "underlying_spot"),
+             ("volume", "open_interest"),
+             f"Divided prices/strikes by {factor}, scaled vol/OI < {iso}"),
+        )
+        for tbl_name, df, date_col, px_cols, qty_cols, fix_msg in specs:
+            mask = cast(pd.Series, (df["ticker"] == t_str) & (df[date_col] < split_date))
+            if _emit_masked_issue(
+                issues, df, mask, date_col, code=AuditCode.UNADJUSTED_SPLIT,
+                table_name=tbl_name, rule=rule, fix=fix_msg, ticker=t_str, details=details,
+            ):
+                for col in px_cols:
+                    df.loc[mask, col] = df.loc[mask, col] / float(factor)
+                for col in qty_cols:
+                    df.loc[mask, col] = (df.loc[mask, col] * factor).astype(np.int64)
     return bars, earnings, chains
 
 
 def _step5_quarantine_crossed_quotes(
-    chains: pd.DataFrame,
-    issues: list[AuditIssue],
+    chains: pd.DataFrame, issues: list[AuditIssue]
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Step 5: Quarantine crossed or negative option quotes without swapping bid/ask."""
     if chains.empty:
         return chains, chains.iloc[0:0].copy()
-
-    bid = chains["bid"].to_numpy(dtype=np.float64)
-    ask = chains["ask"].to_numpy(dtype=np.float64)
+    bid, ask = chains["bid"].to_numpy(dtype=np.float64), chains["ask"].to_numpy(dtype=np.float64)
     bad_mask = (~np.isfinite(bid)) | (~np.isfinite(ask)) | (bid < 0.0) | (ask < 0.0) | (bid > ask)
-
     if not bool(bad_mask.any()):
         return chains, chains.iloc[0:0].copy()
 
     quarantined = chains.loc[bad_mask].reset_index(drop=True)
-    clean_chains = chains.loc[~bad_mask].reset_index(drop=True)
-
     for ticker_val, grp in quarantined.groupby("ticker", sort=False):
-        t_str = str(ticker_val)
         q_dates = sorted(cast(list[date], list(grp["quote_date"])))
         issues.append(
             AuditIssue(
-                code=AuditCode.CROSSED_QUOTE,
-                table_name="option_chains",
-                affected_rows=len(grp),
-                detection_rule="Option quote has bid > ask, negative bid/ask, or non-finite quote",
-                deterministic_fix=(
-                    "Quarantined affected rows into quarantined_quotes without swapping"
-                ),
-                ticker=t_str,
-                date_range=(q_dates[0], q_dates[-1]),
+                AuditCode.CROSSED_QUOTE, "option_chains", len(grp),
+                "Option quote has bid > ask, negative bid/ask, or non-finite quote",
+                "Quarantined affected rows without swapping bid/ask",
+                str(ticker_val), (q_dates[0], q_dates[-1]),
             )
         )
-    return clean_chains, quarantined
+    return chains.loc[~bad_mask].reset_index(drop=True), quarantined
 
 
 def _local_strike_spacing(unique_strikes: list[float], spot: float) -> float:
-    """Compute local strike spacing around ``spot`` from sorted unique strikes."""
     for s_lo, s_hi in zip(unique_strikes, unique_strikes[1:], strict=False):
         if s_lo <= spot <= s_hi:
             return s_hi - s_lo
-    diffs = [
-        s_hi - s_lo
-        for s_lo, s_hi in zip(unique_strikes, unique_strikes[1:], strict=False)
-        if s_hi > s_lo
-    ]
+    diffs = [b - a for a, b in zip(unique_strikes, unique_strikes[1:], strict=False) if b > a]
     return min(diffs) if diffs else 0.0
 
 
 def _step6_reconcile_spot_rounding(
-    bars: pd.DataFrame,
-    chains: pd.DataFrame,
-    issues: list[AuditIssue],
+    bars: pd.DataFrame, chains: pd.DataFrame, issues: list[AuditIssue]
 ) -> pd.DataFrame:
-    """Step 6: Reconcile bounded pre-split rounding discrepancies; fail loud on large mismatches."""
     if chains.empty:
         return chains
-
-    close_lookup: dict[tuple[str, date], float] = {
+    close_lookup = {
         (str(t), cast(date, d)): float(c)
         for t, d, c in zip(bars["ticker"], bars["trade_date"], bars["close"], strict=True)
     }
-
     updates: list[tuple[int, float]] = []
-    reconciled_dates_by_ticker: dict[str, list[date]] = {}
-    reconciled_counts_by_ticker: dict[str, int] = {}
+    dates_by_ticker: dict[str, list[date]] = {}
+    counts_by_ticker: dict[str, int] = {}
     max_diff_by_ticker: dict[str, float] = {}
 
-    group_cols = ["ticker", "quote_date", "expiration_date", "snapshot"]
-    for key, grp in chains.groupby(group_cols, sort=False):
-        t_str, q_date, _exp_date, _snap = cast(tuple[str, date, date, str], key)
+    for key, grp in chains.groupby(
+        ["ticker", "quote_date", "expiration_date", "snapshot"], sort=False
+    ):
+        t_str, q_date, _, _ = cast(tuple[str, date, date, str], key)
         if (t_str, q_date) not in close_lookup:
             raise ValueError(
-                f"Option chain quote_date {q_date} for ticker {t_str!r} has no matching "
-                f"canonical daily_bars close"
+                f"Option chain quote_date {q_date} for {t_str!r} has no canonical daily_bars close"
             )
         canonical_close = close_lookup[(t_str, q_date)]
         unique_strikes = sorted(float(s) for s in grp["strike"].unique())
-        if len(unique_strikes) >= 2:
-            spacing = _local_strike_spacing(unique_strikes, canonical_close)
-            upper_bound = max(0.05, 0.02 * canonical_close, 0.5 * spacing)
-        else:
-            upper_bound = max(0.05, 0.02 * canonical_close)
+        spacing = (
+            _local_strike_spacing(unique_strikes, canonical_close)
+            if len(unique_strikes) >= 2
+            else 0.0
+        )
+        upper_bound = max(0.05, 0.02 * canonical_close, 0.5 * spacing)
 
         for row_idx, spot_val in zip(grp.index, grp["underlying_spot"], strict=True):
             spot_f = float(spot_val)
@@ -603,50 +402,36 @@ def _step6_reconcile_spot_rounding(
             if not math.isfinite(spot_f) or diff > upper_bound:
                 raise ValueError(
                     f"Option chain underlying_spot mismatch exceeds tolerance for "
-                    f"({t_str!r}, {q_date}): underlying_spot={spot_f!r}, "
-                    f"canonical_close={canonical_close:.4f}, |diff|={diff:.4f} > "
-                    f"upper_bound={upper_bound:.4f}"
+                    f"({t_str!r}, {q_date}): spot={spot_f!r}, close={canonical_close:.4f}, "
+                    f"|diff|={diff:.4f} > {upper_bound:.4f}"
                 )
             if diff > _SPOT_EXACT_TOL:
                 updates.append((int(row_idx), canonical_close))
-                reconciled_counts_by_ticker[t_str] = reconciled_counts_by_ticker.get(t_str, 0) + 1
-                reconciled_dates_by_ticker.setdefault(t_str, []).append(q_date)
+                counts_by_ticker[t_str] = counts_by_ticker.get(t_str, 0) + 1
+                dates_by_ticker.setdefault(t_str, []).append(q_date)
                 max_diff_by_ticker[t_str] = max(max_diff_by_ticker.get(t_str, 0.0), diff)
 
     if not updates:
         return chains
-
-    chains = chains.copy()
+    out = chains.copy()
     for row_idx, canonical_close in updates:
-        chains.at[row_idx, "underlying_spot"] = canonical_close
-
-    for t_str, count in reconciled_counts_by_ticker.items():
-        q_dates = sorted(set(reconciled_dates_by_ticker[t_str]))
+        out.at[row_idx, "underlying_spot"] = canonical_close
+    for t_str, count in counts_by_ticker.items():
+        q_dates = sorted(set(dates_by_ticker[t_str]))
         issues.append(
             AuditIssue(
-                code=AuditCode.PRESPLIT_ROUNDING_TIE,
-                table_name="option_chains",
-                affected_rows=count,
-                detection_rule=(
-                    "1e-6 < |underlying_spot - canonical_close| <= "
-                    "max(0.05, 0.02*close, 0.5*local_strike_spacing)"
-                ),
-                deterministic_fix=(
-                    "Reconciled option_chains.underlying_spot to canonical "
-                    "post-adjustment daily_bars.close"
-                ),
-                ticker=t_str,
-                date_range=(q_dates[0], q_dates[-1]),
-                details=(("max_abs_diff_dollars", f"{max_diff_by_ticker[t_str]:.6f}"),),
+                AuditCode.PRESPLIT_ROUNDING_TIE, "option_chains", count,
+                "1e-6 < |spot - close| <= max(0.05, 0.02*close, 0.5*strike_spacing)",
+                "Reconciled option_chains.underlying_spot to canonical daily_bars.close",
+                t_str, (q_dates[0], q_dates[-1]),
+                (("max_abs_diff_dollars", f"{max_diff_by_ticker[t_str]:.6f}"),),
             )
         )
-    return chains
+    return out
 
 
 def load_and_audit_market(
-    daily_bars: pd.DataFrame,
-    earnings: pd.DataFrame,
-    option_chains: pd.DataFrame,
+    daily_bars: pd.DataFrame, earnings: pd.DataFrame, option_chains: pd.DataFrame
 ) -> ForensicsResult:
     """Run the 6-step autonomous vendor-data forensics pipeline."""
     _validate_columns(daily_bars, DAILY_BARS_REQUIRED_COLS, "daily_bars")
@@ -655,187 +440,84 @@ def load_and_audit_market(
 
     bars = _normalize_date_column(daily_bars, "trade_date")
     earns = _normalize_date_column(earnings, "report_date")
-    chains = _normalize_date_column(option_chains, "quote_date")
-    chains = _normalize_date_column(chains, "expiration_date")
-
+    chains = _normalize_date_column(
+        _normalize_date_column(option_chains, "quote_date"), "expiration_date"
+    )
     issues: list[AuditIssue] = []
-
     bars = _step1_deduplicate_bars(bars, issues)
     bars, earns, chains = _step2_unify_ticker_renames(bars, earns, chains, issues)
     missing_by_ticker = _step3_detect_missing_days(bars, issues)
     bars, earns, chains = _step4_adjust_unadjusted_splits(bars, earns, chains, issues)
     chains, quarantined = _step5_quarantine_crossed_quotes(chains, issues)
     chains = _step6_reconcile_spot_rounding(bars, chains, issues)
+    return ForensicsResult(bars, earns, chains, quarantined, issues, missing_by_ticker)
 
-    return ForensicsResult(
-        daily_bars=bars,
-        earnings=earns,
-        option_chains=chains,
-        quarantined_quotes=quarantined,
-        audit_issues=issues,
-        missing_dates_by_ticker=missing_by_ticker,
-    )
+
+def cast_market_df(df: pd.DataFrame, table_name: str, *, skip_empty: bool = False) -> pd.DataFrame:
+    """Cast numeric columns of a canonical market DataFrame to float64 / int64 in place."""
+    if skip_empty and df.empty:
+        return df
+    float_cols, int_cols = MARKET_TABLE_DTYPES[table_name]
+    for col in float_cols:
+        df[col] = df[col].astype(np.float64)
+    for col in int_cols:
+        df[col] = df[col].astype(np.int64)
+    return df
 
 
 def load_and_audit_csv_dir(data_dir: Path) -> ForensicsResult:
     """Load canonical CSV files from ``data_dir`` and run the forensics pipeline."""
-    bars_df = pd.read_csv(data_dir / "daily_bars.csv")
-    earnings_df = pd.read_csv(data_dir / "earnings.csv")
-    chains_df = pd.read_csv(data_dir / "option_chains.csv")
+    bars_df = cast_market_df(
+        pd.read_csv(data_dir / "daily_bars.csv"), "daily_bars", skip_empty=True
+    )
+    earns_df = cast_market_df(pd.read_csv(data_dir / "earnings.csv"), "earnings", skip_empty=True)
+    chains_df = cast_market_df(
+        pd.read_csv(data_dir / "option_chains.csv"), "option_chains", skip_empty=True
+    )
+    return load_and_audit_market(bars_df, earns_df, chains_df)
 
-    if not bars_df.empty:
-        bars_df["volume"] = bars_df["volume"].astype(np.int64)
-        for col in ("open", "high", "low", "close", "iv30"):
-            bars_df[col] = bars_df[col].astype(np.float64)
 
-    if not earnings_df.empty:
-        for col in ("eps_est", "eps_act", "rev_est_m", "rev_act_m", "guide_est_m", "guide_act_m"):
-            earnings_df[col] = earnings_df[col].astype(np.float64)
-
-    if not chains_df.empty:
-        for col in ("strike", "bid", "ask", "iv", "underlying_spot"):
-            chains_df[col] = chains_df[col].astype(np.float64)
-        for col in ("dte_calendar", "volume", "open_interest"):
-            chains_df[col] = chains_df[col].astype(np.int64)
-
-    return load_and_audit_market(bars_df, earnings_df, chains_df)
+def _opt_float(val: object) -> float | None:
+    return None if bool(pd.isna(val)) else float(val)  # type: ignore[arg-type]
 
 
 def to_daily_bars(df: pd.DataFrame) -> tuple[DailyBar, ...]:
     """Convert a canonical ``daily_bars`` DataFrame into immutable ``DailyBar`` records."""
     _validate_columns(df, DAILY_BARS_REQUIRED_COLS, "daily_bars")
-    records: list[DailyBar] = []
-    for ticker, trade_d, o_px, h_px, l_px, c_px, vol, iv30_raw in zip(
-        df["ticker"],
-        df["trade_date"],
-        df["open"],
-        df["high"],
-        df["low"],
-        df["close"],
-        df["volume"],
-        df["iv30"],
-        strict=True,
-    ):
-        iv30_val = None if bool(pd.isna(iv30_raw)) else float(iv30_raw)
-        records.append(
-            DailyBar(
-                ticker=str(ticker),
-                trade_date=_parse_iso_date(trade_d),
-                open_per_share=float(o_px),
-                high_per_share=float(h_px),
-                low_per_share=float(l_px),
-                close_per_share=float(c_px),
-                volume_shares=int(vol),
-                iv30_decimal=iv30_val,
-            )
+    return tuple(
+        DailyBar(
+            str(t), _parse_iso_date(td), float(o), float(h), float(lo), float(c),
+            int(v), _opt_float(iv30),
         )
-    return tuple(records)
+        for t, td, o, h, lo, c, v, iv30 in zip(*(df[c] for c in DAILY_BARS_COLUMNS), strict=True)
+    )
 
 
 def to_earnings_reports(df: pd.DataFrame) -> tuple[EarningsReport, ...]:
     """Convert a canonical ``earnings`` DataFrame into immutable ``EarningsReport`` records."""
     _validate_columns(df, EARNINGS_REQUIRED_COLS, "earnings")
-    records: list[EarningsReport] = []
-    for (
-        event_id,
-        ticker,
-        role,
-        fq,
-        rep_d,
-        session,
-        eps_est,
-        eps_act,
-        rev_est_raw,
-        rev_act_raw,
-        guide_est_raw,
-        guide_act_raw,
-    ) in zip(
-        df["event_id"],
-        df["ticker"],
-        df["role"],
-        df["fiscal_quarter"],
-        df["report_date"],
-        df["session"],
-        df["eps_est"],
-        df["eps_act"],
-        df["rev_est_m"],
-        df["rev_act_m"],
-        df["guide_est_m"],
-        df["guide_act_m"],
-        strict=True,
-    ):
-        rev_est = None if bool(pd.isna(rev_est_raw)) else float(rev_est_raw)
-        rev_act = None if bool(pd.isna(rev_act_raw)) else float(rev_act_raw)
-        guide_est = None if bool(pd.isna(guide_est_raw)) else float(guide_est_raw)
-        guide_act = None if bool(pd.isna(guide_act_raw)) else float(guide_act_raw)
-        records.append(
-            EarningsReport(
-                event_id=str(event_id),
-                ticker=str(ticker),
-                role=cast(CompanyRole, str(role)),
-                fiscal_quarter=str(fq),
-                report_date=_parse_iso_date(rep_d),
-                session=cast(ReportSession, str(session)),
-                eps_estimate_per_share=float(eps_est),
-                eps_actual_per_share=float(eps_act),
-                revenue_estimate_millions=rev_est,
-                revenue_actual_millions=rev_act,
-                guidance_estimate_millions=guide_est,
-                guidance_actual_millions=guide_act,
-            )
+    return tuple(
+        EarningsReport(
+            str(eid), str(t), cast(CompanyRole, str(role)), str(fq), _parse_iso_date(rd),
+            cast(ReportSession, str(sess)), float(ee), float(ea),
+            _opt_float(re_), _opt_float(ra), _opt_float(ge), _opt_float(ga),
         )
-    return tuple(records)
+        for eid, t, role, fq, rd, sess, ee, ea, re_, ra, ge, ga in zip(
+            *(df[c] for c in EARNINGS_COLUMNS), strict=True
+        )
+    )
 
 
 def to_option_quotes(df: pd.DataFrame) -> tuple[OptionQuote, ...]:
     """Convert a canonical ``option_chains`` DataFrame into immutable ``OptionQuote`` records."""
     _validate_columns(df, OPTION_CHAINS_REQUIRED_COLS, "option_chains")
-    records: list[OptionQuote] = []
-    for (
-        ticker,
-        q_date,
-        exp_date,
-        snapshot,
-        opt_type,
-        strike,
-        bid,
-        ask,
-        iv,
-        spot,
-        dte,
-        vol,
-        oi,
-    ) in zip(
-        df["ticker"],
-        df["quote_date"],
-        df["expiration_date"],
-        df["snapshot"],
-        df["option_type"],
-        df["strike"],
-        df["bid"],
-        df["ask"],
-        df["iv"],
-        df["underlying_spot"],
-        df["dte_calendar"],
-        df["volume"],
-        df["open_interest"],
-        strict=True,
-    ):
-        records.append(
-            OptionQuote(
-                ticker=str(ticker),
-                quote_date=_parse_iso_date(q_date),
-                expiration_date=_parse_iso_date(exp_date),
-                snapshot=cast(SnapshotKind, str(snapshot)),
-                option_type=cast(OptionType, str(opt_type)),
-                strike_per_share=float(strike),
-                bid_per_share=float(bid),
-                ask_per_share=float(ask),
-                iv_decimal=float(iv),
-                underlying_spot_per_share=float(spot),
-                dte_calendar=int(dte),
-                volume_contracts=int(vol),
-                open_interest_contracts=int(oi),
-            )
+    return tuple(
+        OptionQuote(
+            str(t), _parse_iso_date(qd), _parse_iso_date(ed), cast(SnapshotKind, str(snap)),
+            cast(OptionType, str(ot)), float(k), float(bid), float(ask), float(iv),
+            float(spot), int(dte), int(vol), int(oi),
         )
-    return tuple(records)
+        for t, qd, ed, snap, ot, k, bid, ask, iv, spot, dte, vol, oi in zip(
+            *(df[c] for c in OPTION_CHAINS_COLUMNS[1:]), strict=True
+        )
+    )

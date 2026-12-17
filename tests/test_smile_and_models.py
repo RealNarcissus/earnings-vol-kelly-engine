@@ -1194,8 +1194,8 @@ def test_nig_variance_matching_zero_drift_and_market_null_martingale() -> None:
     from src.models.ensemble import build_signal_forecast
     from src.schemas import EarningsReport, HistoricalEventRecord
     from src.strategy.kelly_optimizer import (
-        _build_market_null_log_return_grid,
-        _build_nig_log_return_grid,
+        build_market_null_log_return_grid,
+        build_nig_log_return_grid,
     )
 
     closes = [100.0 * math.exp(0.012 * math.sin(i)) for i in range(25)]
@@ -1260,7 +1260,7 @@ def test_nig_variance_matching_zero_drift_and_market_null_martingale() -> None:
         rel_tol=0.02,
     )
 
-    r_nig = _build_nig_log_return_grid(
+    r_nig = build_nig_log_return_grid(
         forecast_zero,
         u,
         risk_free_rate_decimal=ctx.risk_free_rate_decimal,
@@ -1273,7 +1273,7 @@ def test_nig_variance_matching_zero_drift_and_market_null_martingale() -> None:
     )
 
     smile = fit_entry_smile(ctx.entry_chain, ctx.entry_spot_per_share, ctx.entry_iv30_decimal)
-    r_null = _build_market_null_log_return_grid(
+    r_null = build_market_null_log_return_grid(
         smile,
         u,
         entry_dte_calendar=ctx.entry_dte_calendar,
@@ -1293,7 +1293,7 @@ def test_crra_gamma_validation_limit_and_lottery_penalty() -> None:
     from src.strategy.kelly_optimizer import (
         KellyConfig,
         KellyStructureOptimizer,
-        _component_ce_log_wealth,
+        mixture_ce_log_wealth,
     )
 
     assert KellyConfig().risk_aversion_gamma == 2.0
@@ -1302,10 +1302,12 @@ def test_crra_gamma_validation_limit_and_lottery_penalty() -> None:
             KellyConfig(risk_aversion_gamma=bad_gamma)  # type: ignore[arg-type]
 
     wealth = np.array([0.6, 1.0, 1.25, 1.8], dtype=np.float64)
-    ce1 = _component_ce_log_wealth(wealth, risk_aversion_gamma=1.0)
-    ce_near = _component_ce_log_wealth(wealth, risk_aversion_gamma=1.0 + 1e-8)
-    ce2 = _component_ce_log_wealth(wealth, risk_aversion_gamma=2.0)
-    ce3 = _component_ce_log_wealth(wealth, risk_aversion_gamma=3.0)
+    ce1 = mixture_ce_log_wealth(wealth, None, w_nig=1.0, w_null=0.0, risk_aversion_gamma=1.0)
+    ce_near = mixture_ce_log_wealth(
+        wealth, None, w_nig=1.0, w_null=0.0, risk_aversion_gamma=1.0 + 1e-8
+    )
+    ce2 = mixture_ce_log_wealth(wealth, None, w_nig=1.0, w_null=0.0, risk_aversion_gamma=2.0)
+    ce3 = mixture_ce_log_wealth(wealth, None, w_nig=1.0, w_null=0.0, risk_aversion_gamma=3.0)
     assert math.isclose(ce1, ce_near, rel_tol=1e-6, abs_tol=1e-8)
     assert ce3 <= ce2 <= ce1
 
