@@ -120,6 +120,17 @@ def fit_nig_posterior(
 ) -> NIGPosterior:
     """Fit exact conjugate NIG posterior and unconditional null scale from training history."""
     n = len(training_observations)
+    if n == 0:
+        return NIGPosterior(
+            n_obs=0,
+            beta_n=prior.beta0,
+            kappa_n=prior.kappa0,
+            nu_n=prior.nu0,
+            s_n=prior.s0,
+            null_scale=prior.s0,
+            null_df=prior.nu0,
+            composite_rms_scale=prior.composite_scale_prior,
+        )
     c_vals = [compute_raw_peer_composite(obs.peer_reports) for obs in training_observations]
     r_vals = [obs.realized_log_return for obs in training_observations]
 
@@ -180,7 +191,12 @@ def predict_nig_mixture(
         x = raw_c / posterior.composite_rms_scale
 
     nig_mean = posterior.beta_n * x
-    nig_scale = posterior.s_n * math.sqrt(1.0 + (x * x) / posterior.kappa_n)
+    nig_scale = posterior.s_n * math.hypot(1.0, abs(x) / math.sqrt(posterior.kappa_n))
+    if not (math.isfinite(nig_mean) and math.isfinite(nig_scale)):
+        raise ValueError(
+            f"Non-finite NIG predictive parameters for peer_signal_x={x!r}: "
+            f"nig_mean={nig_mean!r}, nig_scale={nig_scale!r}"
+        )
 
     return NIGPredictive(
         raw_composite_decimal=raw_c,

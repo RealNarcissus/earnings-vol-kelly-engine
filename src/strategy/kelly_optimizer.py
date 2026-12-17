@@ -22,6 +22,7 @@ from src.pricing import (
     SmileModel,
     chain_atm_straddle_implied_move_decimal,
     fit_entry_smile,
+    predict_exit_atm_iv,
     price_exit_option_grid,
 )
 from src.risk import (
@@ -185,14 +186,13 @@ def _build_nig_log_return_grid(
         -log_return_clip,
         log_return_clip,
     )
-    shift_eps = risk_free_rate_decimal * dt_hold - math.log(
-        float(np.mean(np.exp(r_eps)))
-    )
-    return np.clip(
-        forecast.nig_mean + r_eps + shift_eps,
-        -log_return_clip,
-        log_return_clip,
-    )
+    forward_log = risk_free_rate_decimal * dt_hold
+    r_centered = r_eps + (forward_log - math.log(float(np.mean(np.exp(r_eps)))))
+    residual = forward_log - math.log(float(np.mean(np.exp(r_centered))))
+    if residual != 0.0:
+        r_centered = r_centered + residual
+    mean_shift = float(np.clip(forecast.nig_mean, -log_return_clip, log_return_clip))
+    return np.asarray(mean_shift + r_centered, dtype=np.float64)
 
 
 def _build_market_null_log_return_grid(
@@ -203,11 +203,12 @@ def _build_market_null_log_return_grid(
     exit_dte_calendar: int,
     risk_free_rate_decimal: float,
     log_return_clip: float,
+    term_structure_crush_ratio: float = 1.0,
 ) -> np.ndarray:
     """Build a martingale-centered market-anchored Gaussian null quantile grid.
 
     Uses the tower-property residual holding variance
-    ``max(1e-8, var_w - iv_diffusive^2 * t_exit)`` and numerically centers the
+    ``max(1e-8, var_w - iv_exit^2 * t_exit)`` and numerically centers the
     discrete grid so ``mean(exp(r_null)) == exp(r_f * dt_hold)``.
     """
     t_exit = exit_dte_calendar / 365.0
@@ -215,12 +216,16 @@ def _build_market_null_log_return_grid(
     var_w = (smile.iv0_entry_decimal * smile.iv0_entry_decimal) * (
         entry_dte_calendar / 365.0
     )
-    var_hold = max(
-        1e-8,
-        var_w
-        - (smile.implied_diffusive_iv_decimal * smile.implied_diffusive_iv_decimal)
-        * t_exit,
-    )
+    if exit_dte_calendar == 0:
+        var_exit = 0.0
+    else:
+        iv_exit = predict_exit_atm_iv(
+            smile,
+            exit_dte_calendar,
+            term_structure_crush_ratio=term_structure_crush_ratio,
+        )
+        var_exit = (iv_exit * iv_exit) * t_exit
+    var_hold = max(1e-8, var_w - var_exit)
     r_raw = np.clip(
         math.sqrt(var_hold) * stats.norm.ppf(u),
         -log_return_clip,
@@ -258,27 +263,87 @@ def _mixture_ce_log_wealth(
         return 0.0
 
     total_w = sum(w for w, _ in active)
+    log_w_list = [(w, np.log(wealth)) for w, wealth in active]
+    mu = sum(w * float(np.mean(lw)) for w, lw in log_w_list) / total_w
     if risk_aversion_gamma == 1.0:
-        return sum(w * float(np.mean(np.log(wealth))) for w, wealth in active) / total_w
+        return mu
 
     a = 1.0 - risk_aversion_gamma
-    log_w_list = [(w, np.log(wealth)) for w, wealth in active]
     worst_log_w = min(float(np.min(lw)) for _, lw in log_w_list)
-    terms: list[float] = []
-    for w, log_w in log_w_list:
+    deltas = [(w, lw - mu) for w, lw in log_w_list]
+
+    max_abs_ad = 0.0
+    ad_list: list[tuple[float, np.ndarray, np.ndarray]] = []
+    for w, d in deltas:
         with np.errstate(over="ignore", invalid="ignore"):
-            a_log_w = a * log_w
-        if not np.all(np.isfinite(a_log_w)):
+            ad = a * d
+        if not np.all(np.isfinite(ad)):
             # Smooth gamma -> +infinity limit: worst-outcome log wealth.
             return worst_log_w
-        m_max = float(np.max(a_log_w))
-        log_mean_pow = m_max + math.log(float(np.mean(np.exp(a_log_w - m_max))))
+        m = float(np.max(np.abs(ad)))
+        if m > max_abs_ad:
+            max_abs_ad = m
+        ad_list.append((w, d, ad))
+
+    if max_abs_ad == 0.0:
+        return mu
+
+    if max_abs_ad <= 0.1:
+        # Exact zero-cancellation cumulant identity (since E_mix[d] == 0):
+        # E_mix[exp(a*d) - 1] = E_mix[(a*d)^2 * h(a*d)], h(x) = (e^x - 1 - x) / x^2.
+        a2s = 0.0
+        h_list: list[tuple[float, np.ndarray, np.ndarray]] = []
+        for w, d, ad in ad_list:
+            h = (
+                1.0 / 2.0
+                + ad
+                * (
+                    1.0 / 6.0
+                    + ad
+                    * (
+                        1.0 / 24.0
+                        + ad
+                        * (
+                            1.0 / 120.0
+                            + ad
+                            * (
+                                1.0 / 720.0
+                                + ad
+                                * (
+                                    1.0 / 5040.0
+                                    + ad
+                                    * (
+                                        1.0 / 40320.0
+                                        + ad
+                                        * (
+                                            1.0 / 362880.0
+                                            + ad * (1.0 / 3628800.0 + ad / 39916800.0)
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+            a2s += w * float(np.mean((ad * ad) * h))
+            h_list.append((w, d, h))
+        a2s /= total_w
+        if a2s > 1e-16:
+            return mu + math.log1p(a2s) / a
+        s_val = sum(w * float(np.mean((d * d) * h)) for w, d, h in h_list) / total_w
+        return mu + a * s_val
+
+    terms: list[float] = []
+    for w, _, ad in ad_list:
+        m_max = float(np.max(ad))
+        log_mean_pow = m_max + math.log(float(np.mean(np.exp(ad - m_max))))
         terms.append(math.log(w) + log_mean_pow)
 
     t_max = max(terms)
     sum_exp = sum(math.exp(t - t_max) for t in terms)
     log_mix = t_max + math.log(sum_exp) - math.log(total_w)
-    return log_mix / a
+    return mu + log_mix / a
 
 
 def _component_ce_log_wealth(
@@ -460,6 +525,7 @@ class KellyStructureOptimizer:
             exit_dte_calendar=ctx.exit_dte_calendar,
             risk_free_rate_decimal=ctx.risk_free_rate_decimal,
             log_return_clip=cfg.log_return_clip,
+            term_structure_crush_ratio=cfg.term_structure_crush_ratio,
         )
         spots_null = np.asarray(ctx.entry_spot_per_share * np.exp(r_null), dtype=np.float64)
 

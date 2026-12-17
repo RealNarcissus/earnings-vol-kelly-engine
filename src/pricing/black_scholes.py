@@ -113,6 +113,19 @@ def _prepare_bs_inputs(
     s_b, k_b, t_b, r_b, sig_b = np.broadcast_arrays(
         spot_arr, strike_arr, t_arr, rate_arr, sigma_arr
     )
+    t_nonneg = np.where(t_b > 0.0, t_b, 0.0)
+    r_eff = np.where(t_b > 0.0, r_b, 0.0)
+    with np.errstate(over="ignore", under="ignore"):
+        disc_exp = -r_eff * t_nonneg
+    if not np.all(np.isfinite(disc_exp)) or np.any(disc_exp > 700.0):
+        raise ValueError(
+            "rate * max(t_years, 0) causes discount-factor overflow "
+            "(-rate * max(t_years, 0) must be finite and <= 700)"
+        )
+    with np.errstate(over="ignore", under="ignore"):
+        k_pv_check = k_b * np.exp(np.clip(disc_exp, -745.0, 700.0))
+    if not np.all(np.isfinite(k_pv_check)):
+        raise ValueError("strike * exp(-rate * max(t_years, 0)) overflows float64")
     return s_b, k_b, t_b, r_b, sig_b, opt
 
 
@@ -144,19 +157,16 @@ def bs_price(
     live = pos_ts & np.isfinite(raw_vol_sqrt_t) & (raw_vol_sqrt_t > _MIN_LIVE_VOL_SQRT_T)
 
     safe_t = np.where(live, t_arr, 1.0)
-    safe_sigma = np.where(live, sig_arr, 1.0)
     safe_r = np.where(live, r_arr, 0.0)
     vol_sqrt_t = np.where(live, raw_vol_sqrt_t, 1.0)
-    disc_live = np.exp(-safe_r * safe_t)
+    disc_live = np.exp(np.clip(-safe_r * safe_t, -745.0, 700.0))
 
-    d1 = (
-        np.log(s_arr) - np.log(k_arr) + (safe_r + 0.5 * safe_sigma * safe_sigma) * safe_t
-    ) / vol_sqrt_t
+    d1 = (np.log(s_arr) - np.log(k_arr) + safe_r * safe_t) / vol_sqrt_t + 0.5 * vol_sqrt_t
     d2 = d1 - vol_sqrt_t
 
     t_nonneg = np.where(t_arr > 0.0, t_arr, 0.0)
     r_nonneg_t = np.where(t_arr > 0.0, r_arr, 0.0)
-    k_pv = k_arr * np.exp(-r_nonneg_t * t_nonneg)
+    k_pv = k_arr * np.exp(np.clip(-r_nonneg_t * t_nonneg, -745.0, 700.0))
 
     if opt == "call":
         live_price = s_arr * ndtr(d1) - k_arr * disc_live * ndtr(d2)
@@ -201,11 +211,9 @@ def bs_greeks(
     safe_r = np.where(live, r_arr, 0.0)
     sqrt_t = np.sqrt(safe_t)
     vol_sqrt_t = np.where(live, raw_vol_sqrt_t, 1.0)
-    disc_live = np.exp(-safe_r * safe_t)
+    disc_live = np.exp(np.clip(-safe_r * safe_t, -745.0, 700.0))
 
-    d1 = (
-        np.log(s_arr) - np.log(k_arr) + (safe_r + 0.5 * safe_sigma * safe_sigma) * safe_t
-    ) / vol_sqrt_t
+    d1 = (np.log(s_arr) - np.log(k_arr) + safe_r * safe_t) / vol_sqrt_t + 0.5 * vol_sqrt_t
     d2 = d1 - vol_sqrt_t
 
     d1_clipped = np.clip(d1, -_PDF_D1_CLIP, _PDF_D1_CLIP)
@@ -217,7 +225,7 @@ def bs_greeks(
 
     t_nonneg = np.where(t_arr > 0.0, t_arr, 0.0)
     r_nonneg_t = np.where(t_arr > 0.0, r_arr, 0.0)
-    k_pv = k_arr * np.exp(-r_nonneg_t * t_nonneg)
+    k_pv = k_arr * np.exp(np.clip(-r_nonneg_t * t_nonneg, -745.0, 700.0))
     non_live_delta_call = np.where(s_arr > k_pv, 1.0, np.where(s_arr < k_pv, 0.0, 0.5))
 
     ndtr_d1 = ndtr(d1)
@@ -239,8 +247,9 @@ def bs_greeks(
         )
 
     price = np.where(live, np.maximum(live_price, 0.0), non_live_price)
-    s_vol_sqrt_t = s_arr * vol_sqrt_t
-    gamma_live = live & (s_vol_sqrt_t > 0.0) & np.isfinite(s_vol_sqrt_t)
+    with np.errstate(under="ignore"):
+        s_vol_sqrt_t = s_arr * vol_sqrt_t
+    gamma_live = live & (s_vol_sqrt_t > 1e-300) & np.isfinite(s_vol_sqrt_t)
     safe_gamma_den = np.where(gamma_live, s_vol_sqrt_t, 1.0)
     gamma = np.where(gamma_live, pdf_d1 / safe_gamma_den, 0.0)
     vega = np.where(live, s_arr * pdf_d1 * sqrt_t, 0.0)

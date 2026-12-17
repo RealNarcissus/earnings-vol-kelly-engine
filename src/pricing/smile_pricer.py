@@ -203,9 +203,8 @@ def fit_entry_smile(
         implied_event_var = 0.0
     else:
         raw_diff = math.sqrt((var_30 - var_w) / (t_30 - t_w))
-        implied_diffusive_iv = float(
-            np.clip(max(raw_diff, DIFFUSIVE_IV_FLOOR_RATIO * iv30), IV_CLIP_MIN, IV_CLIP_MAX)
-        )
+        capped_diff = min(iv0_entry, max(raw_diff, DIFFUSIVE_IV_FLOOR_RATIO * iv30))
+        implied_diffusive_iv = float(np.clip(capped_diff, IV_CLIP_MIN, IV_CLIP_MAX))
         implied_event_var = max(0.0, var_w - (implied_diffusive_iv * implied_diffusive_iv) * t_w)
         term_structure_inverted = False
 
