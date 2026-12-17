@@ -795,6 +795,7 @@ def test_dgp_seed_reproducibility() -> None:
     pd.testing.assert_frame_equal(m1.option_chains, m2.option_chains)
 
 
+@pytest.mark.slow
 def test_dgp_four_world_statistical_properties() -> None:
     peer_corrs: dict[WorldName, float] = {}
     recency_corrs: dict[WorldName, float] = {}

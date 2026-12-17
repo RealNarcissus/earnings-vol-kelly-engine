@@ -228,6 +228,7 @@ def test_public_semis_fixture_and_dual_layers_offline() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_run_benchmark_fast_end_to_end(tmp_path: Path) -> None:
     out_file = tmp_path / "bench.json"
     res = run_benchmark(
@@ -279,6 +280,7 @@ def test_run_benchmark_fast_end_to_end(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_forward_calibration_fast_end_to_end(tmp_path: Path) -> None:
     hist_16, posterior = extract_completed_history_16(seed=42, n_quarters=16)
     assert len(hist_16) == 16

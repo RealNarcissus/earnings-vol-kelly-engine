@@ -68,6 +68,8 @@ from src.strategy.kelly_optimizer import (
     mixture_ce_log_wealth,
 )
 
+pytestmark = pytest.mark.slow
+
 _BASE_DATE: date = date(2025, 7, 15)
 _DEFAULT_SETTINGS = settings(max_examples=1000, deadline=None, derandomize=True)
 

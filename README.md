@@ -102,6 +102,7 @@ From [`research/artifacts/forward_calibration.json`](research/artifacts/forward_
 
 - **`src/`** — Production library with strict AST-enforced isolation (`data`, `pricing`, `risk`, `models`, `strategy` cannot import `src.sim` or `research`):
   - `src/schemas.py` — Pure-stdlib immutable data contracts, accounting constants (`$0.65`/ct, `$5,000` cap, `100` multiplier), and `AuditCode` enum.
+  - `src/numeric.py` — Shared finite/bool/integer scalar guards, Student-$t$ scale helper, and chain uniformity validators.
   - `src/sim/market_generator.py` — 4-world synthetic market DGP (`world_a_full`, `world_b_broken_peer`, `world_c_fair_vol`, `world_d_efficient_null`) with optional vendor corruption injector.
   - `src/data/forensics_loader.py` & `src/data/public_semis.py` — Zero-lookahead vendor audit/repair pipeline and frozen offline `public_semis` fixture loader (`src/data/fixtures/public_semis.json`).
   - `src/pricing/black_scholes.py` & `src/pricing/smile_pricer.py` — Vectorized Black–Scholes pricing/Greeks, quadratic smile fitting, calendar variance conservation, and post-earnings IV crush projection.
@@ -145,6 +146,9 @@ Evaluated strictly against the hypotheses pre-registered in [`research/HYPOTHESE
 All tests, benchmarks, forward calibrations, and figures run 100% offline with pinned dependencies via `uv`:
 
 ```bash
+# Fast inner-loop suite (~20s; excludes heavy 1,000-example Hypothesis & multi-seed tests)
+uv run pytest -m "not slow" -q
+
 # Run targeted or full offline test suite across UTC and non-UTC timezones
 uv run pytest tests/test_report_and_hygiene.py -q
 TZ=UTC uv run pytest -q && TZ=Asia/Seoul uv run pytest -q
