@@ -73,11 +73,9 @@ def _bs_core(
         raise ValueError("strike * exp(-rate * max(t_years, 0)) overflows float64")
 
     pos_ts = (t_arr > 0.0) & (sig_arr > 0.0)
-    raw_vol_sqrt_t = np.where(
-        pos_ts,
-        np.where(pos_ts, sig_arr, 0.0) * np.sqrt(np.where(pos_ts, t_arr, 0.0)),
-        0.0,
-    )
+    with np.errstate(over="ignore", under="ignore"):
+        raw_vol_sqrt_t = np.where(pos_ts, sig_arr, 0.0) * np.sqrt(np.where(pos_ts, t_arr, 0.0))
+    inf_vol = pos_ts & np.isposinf(raw_vol_sqrt_t)
     live = pos_ts & np.isfinite(raw_vol_sqrt_t) & (raw_vol_sqrt_t > _MIN_LIVE_VOL_SQRT_T)
 
     safe_t = np.where(live, t_arr, 1.0)
@@ -93,11 +91,11 @@ def _bs_core(
     if opt == "call":
         ndtr_d2_signed = ndtr(d2)
         live_price = s_arr * ndtr_d1 - k_arr * disc_live * ndtr_d2_signed
-        non_live_price = np.maximum(s_arr - k_pv, 0.0)
+        non_live_price = np.where(inf_vol, s_arr, np.maximum(s_arr - k_pv, 0.0))
     else:
         ndtr_d2_signed = ndtr(-d2)
         live_price = k_arr * disc_live * ndtr_d2_signed - s_arr * ndtr(-d1)
-        non_live_price = np.maximum(k_pv - s_arr, 0.0)
+        non_live_price = np.where(inf_vol, k_pv, np.maximum(k_pv - s_arr, 0.0))
 
     price = np.asarray(
         np.where(live, np.maximum(live_price, 0.0), non_live_price), dtype=np.float64
@@ -105,7 +103,7 @@ def _bs_core(
     if not with_greeks:
         return price, None
 
-    non_live_delta_call = np.where(s_arr > k_pv, 1.0, np.where(s_arr < k_pv, 0.0, 0.5))
+    non_live_delta_call = np.where(inf_vol | (s_arr > k_pv), 1.0, np.where(s_arr < k_pv, 0.0, 0.5))
     d1_clipped = np.clip(d1, -_PDF_D1_CLIP, _PDF_D1_CLIP)
     pdf_d1 = np.where(
         np.abs(d1) <= _PDF_D1_CLIP,
@@ -123,17 +121,19 @@ def _bs_core(
         delta = np.where(live, ndtr_d1 - 1.0, non_live_delta_call - 1.0)
         theta_live = theta_decay + rate_term
 
-    with np.errstate(under="ignore"):
+    with np.errstate(over="ignore", under="ignore"):
         s_vol_sqrt_t = s_arr * vol_sqrt_t
+        rk_pv = r_nonneg_t * k_pv
     gamma_live = live & (s_vol_sqrt_t > 1e-300) & np.isfinite(s_vol_sqrt_t)
     safe_gamma_den = np.where(gamma_live, s_vol_sqrt_t, 1.0)
+    theta_non = 0.0 if opt == "call" else np.where(inf_vol & np.isfinite(rk_pv), rk_pv, 0.0)
 
     return price, BSGreeks(
         price=price,
         delta=np.asarray(delta, dtype=np.float64),
         gamma=np.asarray(np.where(gamma_live, pdf_d1 / safe_gamma_den, 0.0), dtype=np.float64),
         vega=np.asarray(np.where(live, s_arr * pdf_d1 * sqrt_t, 0.0), dtype=np.float64),
-        theta_per_year=np.asarray(np.where(live, theta_live, 0.0), dtype=np.float64),
+        theta_per_year=np.asarray(np.where(live, theta_live, theta_non), dtype=np.float64),
     )
 
 

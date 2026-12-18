@@ -368,6 +368,32 @@ def test_mandatory_adversarial_oracles_present() -> None:
     )
     assert has_hypothesis_given, "Missing @given Hypothesis fuzz oracle in test_payoff_and_risk.py"
 
+    hist_tree = ast.parse(
+        (REPO_ROOT / "tests" / "test_historical_regressions.py").read_text(encoding="utf-8")
+    )
+    hist_funcs = [
+        n
+        for n in ast.walk(hist_tree)
+        if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")
+    ]
+    for idx in range(1, 23):
+        tag = f"_r{idx:02d}_"
+        matching = [fn for fn in hist_funcs if tag in fn.name]
+        assert any(
+            not any(
+                isinstance(d, ast.Call) and isinstance(d.func, ast.Name) and d.func.id == "given"
+                for d in fn.decorator_list
+            )
+            for fn in matching
+        ), f"Missing deterministic minimal regression for {tag}"
+        assert any(
+            any(
+                isinstance(d, ast.Call) and isinstance(d.func, ast.Name) and d.func.id == "given"
+                for d in fn.decorator_list
+            )
+            for fn in matching
+        ), f"Missing @given Hypothesis fuzz test for {tag}"
+
 
 def test_benchmark_regime_partition_matches_canonical_structures() -> None:
     assert BULLISH_STRUCTURES.isdisjoint(BEARISH_STRUCTURES)
