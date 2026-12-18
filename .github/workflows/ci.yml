@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version-file: ".python-version"
+
+      - name: Install pinned dependencies
+        run: uv sync --locked
+
+      - name: Lint (ruff)
+        run: uv run ruff check .
+
+      - name: Static type check (strict pyright)
+        run: uv run pyright --warnings
+
+      - name: Fast offline test suite (UTC)
+        env:
+          TZ: UTC
+        run: uv run pytest -m "not slow" -q
+
+      - name: Fast offline test suite (Asia/Seoul)
+        env:
+          TZ: Asia/Seoul
+        run: uv run pytest -m "not slow" -q

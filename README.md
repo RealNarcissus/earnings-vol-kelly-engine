@@ -110,8 +110,9 @@ From [`research/artifacts/forward_calibration.json`](research/artifacts/forward_
   - `src/models/nig_peer.py`, `src/models/vol_stretch.py`, `src/models/ensemble.py` — Conjugate NIG Bayesian peer regression, `stretch_rv20` volatility estimator, and PIT event context builder.
   - `src/strategy/continuous_vol_ramp.py` & `src/strategy/kelly_optimizer.py` — Model-free vol ramp and 14-structure CRRA (`gamma = 2.0`) null-shrunk fractional-Kelly optimizer.
 - **`research/`** — Pre-registered hypotheses ([`research/HYPOTHESES.md`](research/HYPOTHESES.md)), benchmark runner (`research/run_benchmark.py`), 4Q forward Monte Carlo calibration (`research/forward_calibration.py`), frozen JSON artifacts (`research/artifacts/`), and strictly artifact-only figure generator (`research/figures.py`).
-- **`tests/`** — 100% offline verification suite:
+- **`tests/`** — 100% offline verification suite (**181** tests total: **153** fast inner-loop tests via `-m "not slow"` plus **28** heavy `1,000`-example Hypothesis and multi-seed tests):
   - [`tests/test_math_invariants.py`](tests/test_math_invariants.py): **23** Hypothesis property-based mathematical proofs (`1,000` examples each) + **2** counterexample regression suites (**25** tests total) covering Black–Scholes parity/PDE/convexity, smile no-arbitrage, payoff vertex minimum & scaling homogeneity, NIG conjugate identities, and Kelly No-Trade-Under-Efficiency & `p_null` shrinkage.
+  - [`tests/test_historical_regressions.py`](tests/test_historical_regressions.py): **43** fast minimal regression + Hypothesis fuzz tests locking every historical bug, Cold Gate blocker, and edge case (`R01`–`R22`), protected by an AST presence ratchet in `tests/test_repo_invariants.py`.
   - [`tests/test_repo_invariants.py`](tests/test_repo_invariants.py): **11** executable repository invariants enforcing AST package isolation, zero network imports, zero hardcoded DGP constants in core `src/`, zero wall-clock/local-TZ calls, defined-risk guarantees across all 14 canonical structures, and mandatory adversarial lookahead/forensics oracles.
   - [`tests/test_report_and_hygiene.py`](tests/test_report_and_hygiene.py): Artifact-only AST isolation for `research/figures.py`, deterministic PNG regeneration checks, `README.md` ↔ JSON numerical parity, and link/license hygiene.
 
@@ -146,15 +147,15 @@ Evaluated strictly against the hypotheses pre-registered in [`research/HYPOTHESE
 All tests, benchmarks, forward calibrations, and figures run 100% offline with pinned dependencies via `uv`:
 
 ```bash
-# Fast inner-loop suite (~20s; excludes heavy 1,000-example Hypothesis & multi-seed tests)
+# Fast inner-loop suite (153 passed / 28 slow deselected, ~20s)
 uv run pytest -m "not slow" -q
 
-# Run targeted or full offline test suite across UTC and non-UTC timezones
+# Full offline test suite across UTC and non-UTC timezones (181 tests total)
 uv run pytest tests/test_report_and_hygiene.py -q
 TZ=UTC uv run pytest -q && TZ=Asia/Seoul uv run pytest -q
 
-# Lint and static type check
-uv run ruff check . && uv run pyright
+# Lint and strict static type check
+uv run ruff check . && uv run pyright --warnings
 
 # Regenerate 180-DPI figures strictly from frozen JSON artifacts
 uv run python -m research.figures
