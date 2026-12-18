@@ -19,9 +19,11 @@ All experiments compare three fixed, un-tuned canonical engines under strict def
 - **Point-in-Time Walk-Forward (`pit`):** Primary out-of-sample protocol; every event uses only prior completed events (`exit_date <= entry_date`) and strictly public peer announcements (`is_announcement_public`).
 - **Leave-One-Out Cross-Validation (`loo`):** Secondary diagnostic reported alongside `pit` to quantify small-sample estimation drag vs. full-sample power.
 - **Robustness & Tail Metrics:** Cumulative net P/L, mean P/L per event, **ex-best-trade P/L** (total P/L minus single largest winning event), max peak-to-trough drawdown, win rate, directional vs. volatility structure share, and risk utilization (`avg_max_loss / max_risk_cap`).
-- **Permutation Placebo Test:** Phipson–Smyth exact finite-sample $p$-value
-  $$p = \frac{1 + \sum_{b=1}^{B} \mathbf{1}\{\text{stat}_b \ge \text{stat}_{\text{obs}}\}}{B + 1}, \quad B = 100, \quad \alpha = 0.05$$
-  computed by permuting quarterly peer fundamental payloads across quarters while holding announcement timestamps and PIT visibility masks fixed.
+- **Permutation Placebo Test:** Phipson–Smyth exact finite-sample $p$-value, computed by permuting quarterly peer fundamental payloads across quarters while holding announcement timestamps and PIT visibility masks fixed:
+
+```math
+p = \frac{1 + \sum_{b=1}^{B} \mathbf{1}\{\text{stat}_b \ge \text{stat}_{\text{obs}}\}}{B + 1}, \quad B = 100, \quad \alpha = 0.05
+```
 
 ---
 
@@ -44,7 +46,7 @@ All experiments compare three fixed, un-tuned canonical engines under strict def
 - **Falsification:** Falsified if `continuous_vol_ramp` systematically outperforms Kelly engines across the 12-seed `world_c_fair_vol` matrix.
 
 ### H4 — World D (Pure Market Efficiency Null: $\beta = 0.000$, `vol_recency_bias = 0.00`)
-- **Prediction:** Under fair volatility and zero peer edge, no strategy should exhibit genuine positive alpha; small-sample heavy-tailed Student-$t_{\nu_n}$ ($\nu_n = 4\text{--}10$, $s_0 = 0.075$) can induce Kelly optimizers to pay bid-ask spread and commission friction.
+- **Prediction:** Under fair volatility and zero peer edge, no strategy should exhibit genuine positive alpha; small-sample heavy-tailed Student $t_{\nu_n}$ ($\nu_n = 4\text{--}10$, $s_0 = 0.075$) can induce Kelly optimizers to pay bid-ask spread and commission friction.
 - **Shrinkage Protection:** `kelly_null_shrunk` (`p_null=0.30`) cuts spurious directional trades and reduces drawdown/friction drag relative to `kelly_naive` (`p_null=0.0`), while `continuous_vol_ramp` maintains the smallest drawdowns and lowest friction exposure.
 - **Falsification:** Falsified if `kelly_null_shrunk` exhibits higher directional share or worse multi-seed drawdown than `kelly_naive` in `world_d_efficient_null`.
 
